@@ -1,0 +1,487 @@
+"use client";
+
+import React, { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import {
+  Bot,
+  Check,
+  Edit3,
+  LogOut,
+  Menu,
+  MessageSquarePlus,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Settings,
+  Trash2,
+  User,
+  X,
+} from "lucide-react";
+import { apiFetch, clearAuthSession, getStoredUser, getToken } from "@/lib/api";
+
+export const ACTIVE_CONV_KEY = "cp_active_conversation_id";
+
+export function dispatchActiveConversation(convId: string) {
+  if (typeof window !== "undefined") {
+    localStorage.setItem(ACTIVE_CONV_KEY, convId);
+    window.dispatchEvent(new CustomEvent("cp:conversation-selected", { detail: { convId } }));
+  }
+}
+
+export default function AppShell({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [user, setUser] = useState<{ email: string; full_name?: string } | null>(null);
+  const [ready, setReady] = useState(false);
+
+  const [conversations, setConversations] = useState<any[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string>("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [sidebarError, setSidebarError] = useState("");
+
+  const loadConversations = useCallback(async (q = "") => {
+    try {
+      const res = await apiFetch(`/api/conversations${q ? `?q=${encodeURIComponent(q)}` : ""}`);
+      const list = res.conversations || [];
+      setConversations(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  useEffect(() => {
+    if (pathname === "/login") {
+      setReady(true);
+      return;
+    }
+    const token = getToken();
+    if (!token) {
+      router.replace("/login");
+      return;
+    }
+    setUser(getStoredUser());
+    setReady(true);
+    const savedId = typeof window !== "undefined" ? localStorage.getItem(ACTIVE_CONV_KEY) || "" : "";
+    setActiveConvId(savedId);
+    loadConversations();
+  }, [pathname, router, loadConversations]);
+
+  useEffect(() => {
+    const onRefresh = () => loadConversations(searchQuery);
+    const onSelected = (e: any) => {
+      const cid = e?.detail?.convId || "";
+      setActiveConvId(cid);
+      loadConversations(searchQuery);
+    };
+    window.addEventListener("cp:refresh-workflow", onRefresh);
+    window.addEventListener("cp:conversation-selected", onSelected);
+    return () => {
+      window.removeEventListener("cp:refresh-workflow", onRefresh);
+      window.removeEventListener("cp:conversation-selected", onSelected);
+    };
+  }, [loadConversations, searchQuery]);
+
+  if (pathname === "/login") {
+    return <>{children}</>;
+  }
+
+  if (!ready) {
+    return (
+      <div className="min-h-screen bg-[#090909] flex items-center justify-center text-[#A1A1AA]">
+        <div className="flex items-center gap-3">
+          <Bot className="w-5 h-5 text-[#E8D27D]" />
+          <span className="text-sm">Loading CareerPilot AI...</span>
+        </div>
+      </div>
+    );
+  }
+
+  const handleNewChat = async () => {
+    try {
+      const res = await apiFetch("/api/conversations", {
+        method: "POST",
+        body: JSON.stringify({ title: "New Job Search" }),
+      });
+      const cid = res.conversation?.id;
+      if (cid) {
+        setActiveConvId(cid);
+        dispatchActiveConversation(cid);
+      }
+      await loadConversations(searchQuery);
+      setMobileOpen(false);
+      if (pathname !== "/") router.push("/");
+    } catch {
+      // ignore cleanly
+    }
+  };
+
+  const handleSelectChat = (cid: string) => {
+    setActiveConvId(cid);
+    dispatchActiveConversation(cid);
+    setMobileOpen(false);
+    if (pathname !== "/") router.push("/");
+  };
+
+  const handleRenameSubmit = async (cid: string) => {
+    const title = renameText.trim();
+    if (!title) {
+      setRenamingId(null);
+      return;
+    }
+    try {
+      setSidebarError("");
+      await apiFetch(`/api/conversations/${cid}`, {
+        method: "PUT",
+        body: JSON.stringify({ title }),
+      });
+      setRenamingId(null);
+      await loadConversations(searchQuery);
+    } catch (err: any) {
+      setSidebarError(err?.message || "Could not rename chat.");
+      setRenamingId(null);
+    }
+  };
+
+  const handleDeleteChat = async (cid: string) => {
+    if (deleting) return;
+    setDeleting(true);
+    setSidebarError("");
+    try {
+      await apiFetch(`/api/conversations/${cid}`, { method: "DELETE" });
+    } catch (err: any) {
+      const msg = (err?.message || "").toLowerCase();
+      if (!msg.includes("not found") && !msg.includes("404")) {
+        setSidebarError(err?.message || "Could not delete chat.");
+        setDeleting(false);
+        return;
+      }
+    }
+    try {
+      setConfirmDeleteId(null);
+      setConversations((prev) => prev.filter((c) => c.id !== cid));
+      const list = await loadConversations(searchQuery);
+      if (activeConvId === cid) {
+        if (list.length > 0) {
+          handleSelectChat(list[0].id);
+        } else {
+          setActiveConvId("");
+          if (typeof window !== "undefined") localStorage.removeItem(ACTIVE_CONV_KEY);
+          window.dispatchEvent(new CustomEvent("cp:conversation-selected", { detail: { convId: "" } }));
+        }
+      }
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleLogout = () => {
+    clearAuthSession();
+    router.push("/login");
+  };
+
+  return (
+    <div className="min-h-screen bg-[#090909] text-[#F5F5F5] flex overflow-x-hidden">
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 bg-black/75 z-40 lg:hidden"
+          onClick={() => setMobileOpen(false)}
+        />
+      )}
+
+      {/* SIMPLE CHATGPT-INSPIRED SIDEBAR */}
+      <aside
+        className={`fixed lg:sticky top-0 left-0 z-50 h-screen bg-[#0D0D0D] border-r border-[#292929] flex flex-col transition-all duration-200 shrink-0 ${
+          mobileOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
+        } ${sidebarCollapsed ? "lg:w-[64px]" : "w-68"}`}
+      >
+        {/* Top Brand + New Chat */}
+        <div className="p-3 border-b border-[#292929] space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <Link
+              href="/"
+              onClick={() => setMobileOpen(false)}
+              className="flex items-center gap-2.5 min-w-0"
+            >
+              <div className="w-8 h-8 rounded-lg bg-[#28230F] border border-[#E8D27D]/40 flex items-center justify-center shrink-0">
+                <Bot className="w-4 h-4 text-[#E8D27D]" />
+              </div>
+              {!sidebarCollapsed && (
+                <span className="font-semibold text-sm text-[#F5F5F5] truncate">
+                  CareerPilot
+                </span>
+              )}
+            </Link>
+
+            <button
+              type="button"
+              onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+              className="hidden lg:flex p-1.5 rounded-md text-[#71717A] hover:text-[#F5F5F5] hover:bg-[#191919] cursor-pointer"
+              title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-label="Toggle sidebar"
+            >
+              {sidebarCollapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMobileOpen(false)}
+              className="lg:hidden p-1.5 text-[#A1A1AA] hover:text-[#F5F5F5]"
+              aria-label="Close navigation"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleNewChat}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-[#191919] hover:bg-[#222222] border border-[#292929] hover:border-[#E8D27D]/45 text-xs font-medium text-[#F5F5F5] transition-colors cursor-pointer"
+            title="Start a new independent job search project"
+          >
+            <MessageSquarePlus className="w-4 h-4 text-[#E8D27D] shrink-0" />
+            {!sidebarCollapsed && <span>New Chat</span>}
+          </button>
+
+          {!sidebarCollapsed && (
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-2.5" />
+              <input
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  loadConversations(e.target.value);
+                }}
+                placeholder="Search chats..."
+                className="w-full pl-8 pr-2.5 py-1.5 rounded-lg bg-[#141414] border border-[#292929] text-xs text-[#F5F5F5] placeholder:text-[#71717A] focus:outline-none focus:border-[#E8D27D]/50"
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Chat History List */}
+        <div className="flex-1 overflow-y-auto px-2.5 py-3 space-y-1">
+          {!sidebarCollapsed && (
+            <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#71717A]">
+              Chat History
+            </div>
+          )}
+          {!sidebarCollapsed && conversations.length === 0 ? (
+            <p className="px-2 py-3 text-xs text-[#71717A]">
+              No conversations yet. Click New Chat to start your job search project.
+            </p>
+          ) : (
+            conversations.map((c) => {
+              const isActive = pathname === "/" && activeConvId === c.id;
+              return (
+                <div
+                  key={c.id}
+                  className={`group flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-xs transition-colors ${
+                    isActive
+                      ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/25"
+                      : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
+                  }`}
+                >
+                  {sidebarCollapsed ? (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectChat(c.id)}
+                      className="w-full flex justify-center cursor-pointer"
+                      title={c.title}
+                    >
+                      <span className="w-2 h-2 rounded-full bg-[#E8D27D]/70" />
+                    </button>
+                  ) : renamingId === c.id ? (
+                    <div className="flex items-center gap-1 w-full">
+                      <input
+                        value={renameText}
+                        onChange={(e) => setRenameText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") handleRenameSubmit(c.id);
+                          if (e.key === "Escape") setRenamingId(null);
+                        }}
+                        autoFocus
+                        className="flex-1 min-w-0 px-2 py-0.5 rounded bg-[#141414] border border-[#E8D27D]/40 text-xs text-[#F5F5F5] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleRenameSubmit(c.id)}
+                        className="text-[#86B99A] p-0.5 cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectChat(c.id)}
+                        className="flex-1 min-w-0 text-left truncate cursor-pointer"
+                        title={c.title}
+                      >
+                        {c.title}
+                      </button>
+                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setRenamingId(c.id);
+                            setRenameText(c.title || "");
+                          }}
+                          title="Rename chat"
+                          className="p-1 text-[#71717A] hover:text-[#E8D27D] cursor-pointer"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteId(c.id);
+                          }}
+                          title="Delete chat"
+                          className="p-1 text-[#71717A] hover:text-[#E28A8A] cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Bottom: Settings + Profile + Logout */}
+        <div className="p-2.5 border-t border-[#292929] space-y-1">
+          <Link
+            href="/settings"
+            onClick={() => setMobileOpen(false)}
+            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+              pathname === "/settings"
+                ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/25"
+                : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
+            }`}
+          >
+            <Settings className="w-4 h-4 shrink-0" />
+            {!sidebarCollapsed && <span>Settings</span>}
+          </Link>
+
+          <Link
+            href="/profile-analysis"
+            onClick={() => setMobileOpen(false)}
+            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+              pathname === "/profile-analysis"
+                ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/25"
+                : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
+            }`}
+          >
+            <User className="w-4 h-4 shrink-0" />
+            {!sidebarCollapsed && <span>Profile</span>}
+          </Link>
+
+          <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-[#141414] border border-[#292929]">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-7 h-7 rounded-full bg-[#28230F] border border-[#E8D27D]/30 flex items-center justify-center text-xs font-semibold text-[#E8D27D] shrink-0">
+                {(user?.full_name || user?.email || "U").charAt(0).toUpperCase()}
+              </div>
+              {!sidebarCollapsed && (
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-[#F5F5F5] truncate">
+                    {user?.full_name || "CareerPilot User"}
+                  </div>
+                  <div className="text-[11px] text-[#71717A] truncate">
+                    {user?.email || ""}
+                  </div>
+                </div>
+              )}
+            </div>
+            {!sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                title="Logout"
+                aria-label="Logout"
+                className="p-1.5 rounded-md text-[#71717A] hover:text-[#E28A8A] hover:bg-[#191919] cursor-pointer shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </aside>
+
+      {/* MAIN WORKSPACE */}
+      <div className="flex-1 flex flex-col min-w-0 bg-[#101010]">
+        <header className="h-12 border-b border-[#292929] bg-[#0D0D0D]/95 backdrop-blur px-4 lg:px-6 flex items-center justify-between sticky top-0 z-30 lg:hidden">
+          <button
+            type="button"
+            onClick={() => setMobileOpen(true)}
+            className="p-1.5 rounded-md text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
+            aria-label="Open navigation"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+          <span className="text-sm font-medium text-[#F5F5F5]">CareerPilot AI</span>
+          <button
+            type="button"
+            onClick={handleNewChat}
+            className="p-1.5 rounded-md text-[#E8D27D]"
+            aria-label="New Chat"
+          >
+            <MessageSquarePlus className="w-4 h-4" />
+          </button>
+        </header>
+
+        <main className="flex-1 min-w-0 w-full max-w-5xl mx-auto px-4 lg:px-8 flex flex-col">
+          {children}
+        </main>
+      </div>
+
+      {/* Delete Chat Confirmation Modal */}
+      {confirmDeleteId && (
+        <div className="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4">
+          <div className="bg-[#141414] border border-[#292929] rounded-2xl max-w-sm w-full p-5 space-y-4">
+            <h3 className="text-sm font-semibold text-[#F5F5F5]">Delete Conversation?</h3>
+            <p className="text-xs text-[#A1A1AA] leading-relaxed">
+              This removes this chat&apos;s messages and drafts. Shared uploaded resumes referenced by other chats remain safe.
+            </p>
+            {sidebarError && (
+              <p className="text-xs text-[#E28A8A]">{sidebarError}</p>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => {
+                  setConfirmDeleteId(null);
+                  setSidebarError("");
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[#191919] border border-[#292929] text-xs text-[#A1A1AA] cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => handleDeleteChat(confirmDeleteId)}
+                className="px-3 py-1.5 rounded-lg bg-[#261616] border border-[#492727] text-xs text-[#E28A8A] font-medium cursor-pointer disabled:opacity-50"
+              >
+                {deleting ? "Deleting..." : "Delete Chat"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

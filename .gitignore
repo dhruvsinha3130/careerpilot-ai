@@ -1,0 +1,28 @@
+# Environment secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+!**/.env.example
+
+# Local SQLite database & uploaded resumes
+backend/data/
+*.db
+*.sqlite*
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Next.js / Node
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+

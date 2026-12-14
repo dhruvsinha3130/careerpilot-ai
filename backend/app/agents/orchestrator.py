@@ -1,0 +1,826 @@
+import json
+import re
+import uuid
+from typing import Any, Dict, List, Optional
+from ..database import db, utc_now
+from ..services.llm_service import llm_service, LLMNotConfiguredError, LLMQuotaError
+from .job_hunter import run_job_hunter
+from .job_matcher import compute_batch_summary, score_jobs_for_user
+from .company_researcher import research_company_and_contacts
+from .resume_customizer import customize_resume_for_job
+from .outreach_agent import generate_outreach_drafts, recommend_job_outreach_strategy
+from .interview_coach import generate_interview_prep_kit
+from .hr_radar import analyze_hr_post, discover_hr_posts, list_hr_radar_posts
+from .application_prep import generate_application_package
+
+
+def _log_activity(user_id: str, agent_name: str, command: str, status: str = "running", progress: int = 10, summary: str = "") -> str:
+    aid = str(uuid.uuid4())
+    db.upsert(
+        "agent_activities",
+        {
+            "id": aid,
+            "user_id": user_id,
+            "agent_name": agent_name,
+            "command": command,
+            "status": status,
+            "progress": progress,
+            "summary": summary,
+            "started_at": utc_now(),
+        },
+    )
+    return aid
+
+
+def _finish_activity(aid: str, user_id: str, status: str, summary: str, details: Dict[str, Any] = None) -> None:
+    db.update_by_id(
+        "agent_activities",
+        aid,
+        user_id,
+        {
+            "status": status,
+            "progress": 100 if status == "completed" else 0,
+            "summary": summary,
+            "details": details or {},
+            "completed_at": utc_now(),
+        },
+    )
+
+
+def _heuristic_parse_command(command: str) -> Dict[str, Any]:
+    low = command.lower().strip()
+    count_m = re.search(r"\b(\d{1,2})\b", low)
+    count = int(count_m.group(1)) if count_m else 20
+
+    loc = ""
+    loc_m = re.search(r"\bin\s+([a-zA-Z\s,]+?)(?:\s+with|\s+for|\.|,|$)", command, re.I)
+    if loc_m:
+        loc = loc_m.group(1).strip()
+
+    if any(k in low for k in ("analyze this linkedin", "analyze this hr post", "analyze post", "looking to connect with")):
+        return {"intent": "hr_radar_analyze", "params": {"raw_text": command}}
+    if any(k in low for k in ("hr professional", "recruiters looking", "hr radar", "hr post", "hiring post", "posting about hiring")):
+        role = re.sub(r"@?careerpilot", "", command, flags=re.I)
+        role = re.sub(r"\b(find|hr|professionals?|recruiters?|posting|about|hiring|looking|for|freshers?|developers?)\b", " ", role, flags=re.I)
+        role = re.sub(r"\s+", " ", role).strip(" .,") or "Python Developer OR MERN OR Data Analyst"
+        return {"intent": "hr_radar_discover", "params": {"role_query": role, "location": loc or "India"}}
+    if any(k in low for k in ("which hr should i contact", "email hr before applying", "prepare a message according to", "outreach strategy", "should i apply first")):
+        return {"intent": "strategy_advice", "params": {"question": command}}
+    if any(k in low for k in ("prepare applications for", "prepare top")) and re.search(r"\btop\s*\d+", low):
+        top_m = re.search(r"\btop\s*(\d+)", low)
+        return {"intent": "batch_prepare_top", "params": {"count": min(20, max(1, int(top_m.group(1)) if top_m else 10))}}
+    if ("last 24 hours" in low or "24h" in low or "match score is above" in low or "request a referral" in low or "above 80" in low) and any(k in low for k in ("show", "filter", "list")):
+        score_m = re.search(r"(?:above|>=?)\s*(\d{2})", low)
+        return {
+            "intent": "filter_jobs",
+            "params": {
+                "fresh_24h": "24" in low,
+                "min_score": int(score_m.group(1)) if score_m else (80 if "80" in low else 0),
+                "referral_only": "referral" in low,
+            },
+        }
+    if any(k in low for k in ("exclude compan", "last 7 days", "last 14 days", "last 30 days", "more jobs", "new jobs")):
+        days_m = re.search(r"last\s*(\d+)\s*day", low)
+        days_val = int(days_m.group(1)) if days_m else (7 if "7 day" in low else None)
+        excl_comp = "exclude" in low and "compan" in low
+        role = re.sub(r"@?careerpilot", "", command, flags=re.I)
+        role = re.sub(r"\b(find|me|more|new|search|for|get|posted|in|the|last|\d+|days?|jobs?|openings?|exclude|companies|already|shown)\b", " ", role, flags=re.I)
+        role = re.sub(r"\s+", " ", role).strip(" .,")
+        return {
+            "intent": "find_jobs",
+            "params": {
+                "role": role,
+                "location": loc,
+                "count": min(max(count, 5), 50),
+                "experience_level": "fresher" if "fresher" in low else "",
+                "work_mode": "remote" if "remote" in low else "",
+                "posted_within_days": days_val,
+                "exclude_shown_companies": excl_comp,
+            },
+        }
+    if any(k in low for k in ("only show", "filter", "exclude jobs", "more than", "less than")) and any(k in low for k in ("remote", "year", "yrs", "experience", "hybrid", "intern", "full")):
+        max_yrs = None
+        ym = re.search(r"more than\s*(\d+)\s*year", low)
+        if ym:
+            max_yrs = int(ym.group(1))
+        wm = "remote" if "remote" in low else ("hybrid" if "hybrid" in low else "")
+        return {"intent": "filter_jobs", "params": {"work_mode": wm, "max_years": max_yrs}}
+    if any(k in low for k in ("analyze my resume", "review my resume", "resume analysis", "check my resume")):
+        return {"intent": "analyze_resume", "params": {}}
+    if any(k in low for k in ("research compan", "referral contact", "find contacts", "find hr", "hr email", "more engineer", "another hr", "research my shortlisted")):
+        return {"intent": "research_companies", "params": {"find_more": any(k in low for k in ("more", "another", "hr email"))}}
+    if any(k in low for k in ("customize", "tailor", "rewrite this resume", "rewrite resume", "resume again", "resume for")):
+        return {"intent": "customize_resume", "params": {}}
+    if any(k in low for k in ("outreach", "referral email", "linkedin message", "draft email", "cold email", "cold emails")):
+        return {"intent": "prepare_outreach", "params": {}}
+    if any(k in low for k in ("interview", "mock interview", "prepare me for", "prepare my interview")):
+        comp_m = re.search(r"\b(?:at|for)\s+([a-zA-Z0-9\s.&\-]{2,40})$", command, re.I)
+        return {"intent": "interview_prep", "params": {"company_hint": comp_m.group(1).strip() if comp_m else ""}}
+    if any(k in low for k in ("match", "score jobs", "rank jobs")):
+        return {"intent": "match_jobs", "params": {}}
+    if any(k in low for k in ("find", "search", "jobs", "openings", "internships", "hiring", "similar jobs")):
+        role = re.sub(r"@?careerpilot", "", command, flags=re.I)
+        role = re.sub(r"\b(find|me|the|latest|more|similar|requiring|search|for|get|\d+|0[-–]1\s*years?|years?|fresher[s]?|jobs?|openings?|in\s+[a-zA-Z\s]+)\b", " ", role, flags=re.I)
+        role = re.sub(r"\s+", " ", role).strip(" .,")
+        exp = "fresher" if any(k in low for k in ("fresher", "0-1", "0–1", "entry", "junior", "graduate")) else ("internship" if "intern" in low else "")
+        wm = "remote" if "remote" in low else ""
+        days_w = 1 if ("24h" in low or "24 hour" in low) else (3 if "latest" in low else None)
+        return {"intent": "find_jobs", "params": {"role": role, "location": loc, "count": min(max(count, 5), 55), "experience_level": exp, "work_mode": wm, "posted_within_days": days_w}}
+    return {"intent": "general_chat", "params": {}}
+
+
+def determine_application_route(job: Dict[str, Any], contacts: List[Dict[str, Any]], resume: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Application Routing Agent: decides Route A (Direct Application) vs Route B (HR / Recruiter Outreach)."""
+    url = (job.get("application_url") or "").strip()
+    approved_contacts = [c for c in contacts if c.get("approval_status") == "approved"]
+    has_direct_url = bool(url.startswith("http"))
+    is_restricted_board = any(b in url.lower() for b in ("indeed.com/jobs", "naukri.com/", "wellfound.com/jobs", "foundit.in/srp"))
+    direct_available = has_direct_url and not is_restricted_board
+
+    if direct_available and approved_contacts:
+        route_type = "Route A + B — Direct Application & Referral Outreach"
+    elif direct_available:
+        route_type = "Route A — Direct Application"
+    else:
+        route_type = "Route B — HR / Recruiter Outreach"
+
+    skills = job.get("required_skills") or []
+    checklist = [
+        f"Review official listing ({job.get('source') or 'Career Page'})",
+        f"Attach customized resume: {resume.get('title') if resume else 'Generate & approve tailored PDF/DOCX'}",
+    ]
+    if skills:
+        checklist.append(f"Highlight verified skills matching JD: {', '.join(skills[:5])}")
+    if job.get("experience_required"):
+        checklist.append(f"Confirm experience fit: {job.get('experience_required')}")
+    if approved_contacts:
+        checklist.append(f"Send approved outreach to {len(approved_contacts)} contact(s)")
+
+    return {
+        "route_type": route_type,
+        "direct_available": direct_available,
+        "outreach_recommended": (not direct_available) or len(approved_contacts) > 0,
+        "checklist": checklist,
+    }
+
+
+async def parse_command(user_id: str, command: str) -> Dict[str, Any]:
+    heuristic = _heuristic_parse_command(command)
+    prompt = f"""Parse the user's command to @CareerPilot into one intent and parameters.
+Intents:
+- find_jobs (params: role, location, count, experience_level, work_mode)
+- analyze_resume (params: {{}})
+- match_jobs (params: {{}})
+- research_companies (params: {{}})
+- customize_resume (params: {{}})
+- prepare_outreach (params: {{}})
+- interview_prep (params: {{}})
+- general_chat (params: {{}})
+
+Command: "{command}"
+Return JSON: {{"intent": "...", "params": {{...}}}}"""
+    try:
+        res = await llm_service.generate_json(user_id=user_id, prompt=prompt, temperature=0.1)
+        data = res["data"]
+        if isinstance(data, dict) and data.get("intent"):
+            return data
+    except Exception:
+        pass
+    return heuristic
+
+
+async def analyze_profile_and_resume(user_id: str) -> Dict[str, Any]:
+    aid = _log_activity(user_id, "Resume Analysis Agent", "Analyze uploaded resume & profile", "running", 35, "Extracting skills, projects, keywords, and improvement suggestions...")
+    profile = db.select_one("profiles", id=user_id) or {}
+    prefs = db.select_one("job_preferences", user_id=user_id) or {}
+    resumes = db.select_all("resumes", user_id=user_id, order_by="created_at")
+    originals = [r for r in resumes if r.get("is_original")]
+    target_resume = originals[0] if originals else (resumes[0] if resumes else None)
+
+    if not target_resume and not profile.get("skills"):
+        _finish_activity(aid, user_id, "failed", "No resume uploaded to analyze.")
+        raise ValueError("Please upload your resume first before running profile analysis.")
+
+    skills = list(profile.get("skills") or (target_resume or {}).get("structured_data", {}).get("skills") or [])
+    pref_skills = list(prefs.get("skills") or [])
+    target_roles = list(prefs.get("target_roles") or [])
+    lower_skills = {s.lower() for s in skills}
+    missing_keywords = [ps for ps in pref_skills if ps.lower() not in lower_skills]
+
+    role_keywords_map = {
+        "python": ["FastAPI", "Django", "SQL", "Docker", "REST API", "Pytest"],
+        "ai": ["PyTorch", "TensorFlow", "LLM", "RAG", "Scikit-learn", "Python"],
+        "ml": ["PyTorch", "Scikit-learn", "Pandas", "NumPy", "SQL"],
+        "full stack": ["React", "TypeScript", "Next.js", "Node.js", "PostgreSQL", "Docker"],
+        "data": ["SQL", "Pandas", "Python", "Statistics", "Tableau"],
+    }
+    for r in target_roles:
+        rl = r.lower()
+        for k, kws in role_keywords_map.items():
+            if k in rl:
+                for kw in kws:
+                    if kw.lower() not in lower_skills and kw not in missing_keywords:
+                        missing_keywords.append(kw)
+
+    suggestions: List[str] = []
+    if not profile.get("summary"):
+        suggestions.append("Add a concise 2-3 sentence professional summary tailored to your target roles.")
+    if missing_keywords:
+        suggestions.append(f"If you have real experience with {', '.join(missing_keywords[:5])}, list them explicitly in your skills and project bullets for ATS matching.")
+    if not (profile.get("projects") or []):
+        suggestions.append("Add 2-3 concrete projects with tech stack and specific deliverables.")
+    if not suggestions:
+        suggestions.append("Your profile covers core skills well. Keep project descriptions concise and outcome-focused.")
+
+    relevant_roles = target_roles or (
+        ["Python Developer", "Backend Engineer"] if "python" in lower_skills else ["Software Engineer"]
+    )
+
+    analysis = {
+        "skills_detected": skills,
+        "missing_or_weak_keywords": missing_keywords[:12],
+        "relevant_job_roles": relevant_roles[:8],
+        "resume_improvement_suggestions": suggestions,
+        "education": profile.get("education") or [],
+        "experience": profile.get("experience") or [],
+        "projects": profile.get("projects") or [],
+        "certifications": profile.get("certifications") or [],
+        "technologies": skills[:15],
+        "keywords": skills[:15],
+        "analyzed_at": utc_now(),
+    }
+
+    prompt = f"""Analyze this candidate's ACTUAL resume and job preferences. NEVER invent skills, experience, or education not present in their resume.
+Return strict JSON:
+{{
+  "skills_detected": ["only verified skills from resume"],
+  "missing_or_weak_keywords": ["keywords from target roles/preferences not yet visible in resume"],
+  "relevant_job_roles": ["matching roles based on their actual background"],
+  "resume_improvement_suggestions": ["practical, truthful ATS suggestions"]
+}}
+
+PROFILE: {json.dumps({k: profile.get(k) for k in ("headline", "summary", "skills", "experience", "education", "projects", "certifications")})}
+PREFERENCES: {json.dumps(prefs)}
+RESUME EXCERPT: {(target_resume.get('extracted_text') if target_resume else '')[:4000]}
+"""
+    try:
+        ai_res = await llm_service.generate_json(
+            user_id=user_id,
+            prompt=prompt,
+            system_instruction="You are a truthful CareerPilot Resume Analysis Agent. Never fabricate skills or experience.",
+            temperature=0.2,
+        )
+        d = ai_res["data"]
+        if isinstance(d, dict):
+            if d.get("missing_or_weak_keywords"):
+                analysis["missing_or_weak_keywords"] = d["missing_or_weak_keywords"][:12]
+            if d.get("relevant_job_roles"):
+                analysis["relevant_job_roles"] = d["relevant_job_roles"][:8]
+            if d.get("resume_improvement_suggestions"):
+                analysis["resume_improvement_suggestions"] = d["resume_improvement_suggestions"][:6]
+            analysis["analyzed_by"] = f"{ai_res['provider']}:{ai_res['model']}"
+    except (LLMNotConfiguredError, LLMQuotaError, Exception):
+        analysis["analyzed_by"] = "local_analyzer"
+
+    if target_resume:
+        sd = dict(target_resume.get("structured_data") or {})
+        sd["_analysis"] = analysis
+        target_resume = db.update_by_id(
+            "resumes",
+            target_resume["id"],
+            user_id,
+            {"structured_data": sd, "status": "analyzed", "updated_at": utc_now()},
+        ) or target_resume
+
+    _finish_activity(
+        aid,
+        user_id,
+        "completed",
+        f"Profile analyzed: {len(skills)} verified skills, {len(analysis['missing_or_weak_keywords'])} keyword gaps identified.",
+        {"skills_count": len(skills), "gaps_count": len(analysis["missing_or_weak_keywords"])},
+    )
+    return {"analysis": analysis, "resume": target_resume, "profile": profile}
+
+
+def _auto_title_from_command(command: str) -> str:
+    clean = re.sub(r"@?careerpilot", "", command, flags=re.I).strip()
+    clean = re.sub(r"^(find|me|search|for|please|get)\s+", "", clean, flags=re.I).strip(" .")
+    if not clean:
+        return "Job Search Project"
+    return (clean[:46] + "...") if len(clean) > 46 else clean.capitalize()
+
+
+async def handle_careerpilot_command(
+    user_id: str,
+    command: str,
+    context: Optional[Dict[str, Any]] = None,
+    conversation_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    ctx = dict(context or {})
+    conv_id = conversation_id or ctx.get("conversation_id") or ""
+    conv = db.get_conversation(user_id, conv_id) if conv_id else None
+    if conv_id and not conv:
+        conv = db.create_conversation(user_id, title=_auto_title_from_command(command))
+        conv_id = conv["id"]
+
+    # Auto-title new chat on first prompt
+    if conv and conv.get("title") in ("New Job Search", "New Chat", ""):
+        db.update_conversation(user_id, conv_id, {"title": _auto_title_from_command(command)})
+
+    # Store user message scoped to conversation_id
+    db.upsert(
+        "chat_messages",
+        {
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "role": "user",
+            "content": command,
+            "metadata": {"conversation_id": conv_id},
+            "created_at": utc_now(),
+        },
+    )
+
+    master_aid = _log_activity(user_id, "CareerPilot", command, "running", 20, "Understanding command & checking conversation context...")
+    parsed = await parse_command(user_id, command)
+    intent = parsed.get("intent", "general_chat")
+    params = parsed.get("params") or {}
+
+    all_jobs_user = db.select_all("jobs", user_id=user_id, order_by="match_score")
+    if conv:
+        wf = conv.get("workflow_state") or {}
+        conv_jids = set(wf.get("job_ids") or [])
+        conv_short_ids = set(wf.get("shortlisted_job_ids") or [])
+        all_jobs = [j for j in all_jobs_user if j["id"] in conv_jids]
+        selected_jobs = [j for j in all_jobs if j["id"] in conv_short_ids or j.get("selected")]
+    else:
+        all_jobs = all_jobs_user
+        selected_jobs = [j for j in all_jobs if j.get("selected")]
+
+    ctx_job_id = ctx.get("selected_job_id")
+    ctx_job = db.select_one("jobs", id=ctx_job_id, user_id=user_id) if ctx_job_id else None
+    target_jobs = ([ctx_job] if ctx_job else []) or selected_jobs or all_jobs[:3]
+
+    reply = ""
+    action_data: Dict[str, Any] = {"intent": intent, "conversation_id": conv_id}
+
+    def _serialize_job_card(j: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": j["id"],
+            "title": j.get("title", ""),
+            "company": j.get("company", ""),
+            "location": j.get("location", ""),
+            "work_mode": j.get("work_mode", ""),
+            "employment_type": j.get("employment_type", ""),
+            "salary": j.get("salary", ""),
+            "experience_required": j.get("experience_required", ""),
+            "source": j.get("source", ""),
+            "posted_date": j.get("posted_date", ""),
+            "description": j.get("description", ""),
+            "required_skills": j.get("required_skills") or [],
+            "match_score": j.get("match_score", 0),
+            "match_category": j.get("match_category", ""),
+            "match_breakdown": j.get("match_breakdown") or {},
+            "matching_skills": j.get("matching_skills") or [],
+            "missing_skills": j.get("missing_skills") or [],
+            "potential_concerns": j.get("potential_concerns") or [],
+            "why_suitable": j.get("why_suitable", ""),
+            "application_url": j.get("application_url", ""),
+            "selected": bool(j.get("selected", False)),
+            "is_duplicate": bool(j.get("is_duplicate", False)),
+            "is_expired": bool(j.get("is_expired", False)),
+            "application_status": j.get("application_status", "Discovered"),
+        }
+
+    try:
+        if intent == "find_jobs":
+            aid1 = _log_activity(user_id, "Job Hunter", command, "running", 35, "Searching accessible job sources...")
+            excl_comps = [j.get("company", "") for j in all_jobs] if params.get("exclude_shown_companies") else []
+            search_res = await run_job_hunter(
+                user_id=user_id,
+                role=params.get("role") or "",
+                location=params.get("location") or "",
+                experience_level=params.get("experience_level") or "",
+                work_mode=params.get("work_mode") or "",
+                limit=int(params.get("count") or 20),
+                conversation_id=conv_id or None,
+                exclude_companies=excl_comps,
+                posted_within_days=params.get("posted_within_days"),
+            )
+            _finish_activity(aid1, user_id, "completed", f"Found {search_res['total_found']} unique real jobs across accessible sources.")
+
+            aid2 = _log_activity(user_id, "Job Matcher", "Score discovered jobs", "running", 65, "Analyzing resume vs job requirements...")
+            new_ids = [j["id"] for j in search_res["jobs"]]
+            scored = await score_jobs_for_user(user_id, new_ids)
+            _finish_activity(aid2, user_id, "completed", f"Scored {len(scored)} unique jobs.")
+
+            # Automated connected HR Radar discovery running cleanly with each job search
+            hr_found = 0
+            try:
+                hr_rad = await discover_hr_posts(
+                    user_id=user_id,
+                    role_query=params.get("role") or "",
+                    location=params.get("location") or "India",
+                    limit=15,
+                    conversation_id=conv_id or None,
+                )
+                hr_found = hr_rad.get("relevant_count", 0)
+            except Exception:
+                pass
+            try:
+                from .job_monitor import ensure_default_monitor_for_conversation
+                ensure_default_monitor_for_conversation(user_id, conv_id or None)
+            except Exception:
+                pass
+
+            strong = sum(1 for j in scored if j.get("match_score", 0) >= 80)
+            good = sum(1 for j in scored if 65 <= j.get("match_score", 0) < 80)
+            conn_lines = [f"- **{s['source']}**: {s['status']} ({s['count']} found)" for s in search_res["source_statuses"]]
+            loc_str = f" in **{search_res['location']}**" if search_res["location"] else ""
+            exp_note = f"\n\n> {search_res['expansion_note']}" if search_res.get("expansion_note") else ""
+            excl_note = f" · {search_res.get('excluded_count', 0)} ineligible (e.g., 3–5+ yr mandatory) excluded" if search_res.get("excluded_count") else ""
+            reply = (
+                f"Job Hunter, Job Matcher & HR Radar completed your discovery for **{search_res['query']}**{loc_str}.\n\n"
+                f"- **Eligible Jobs Found:** {search_res['total_found']} of {search_res.get('requested_limit', 20)} requested "
+                f"({search_res.get('exact_matches_count', search_res['total_found'])} direct, "
+                f"{search_res.get('relaxed_matches_count', 0)} similar, {search_res['duplicates_flagged']} duplicates skipped{excl_note})\n"
+                f"- **HR Radar:** Automatically discovered **{hr_found}** relevant hiring/networking signal(s) in the **HR Radar** tab.\n"
+                f"- **Tiers:** {strong} Strong Matches, {good} Good Matches"
+                f"{exp_note}\n\n"
+                f"**Source Status:**\n" + "\n".join(conn_lines) +
+                "\n\nReview eligible jobs under **Jobs** and automated hiring posts under **HR Radar**."
+            )
+            action_data["jobs_count"] = len(scored)
+            action_data["hr_radar_count"] = hr_found
+            action_data["route"] = "/"
+            action_data["source_statuses"] = search_res["source_statuses"]
+            action_data["excluded_jobs"] = search_res.get("excluded_jobs", [])
+            action_data["batch_summary"] = compute_batch_summary(
+                scored,
+                db.select_all("referral_contacts", user_id=user_id),
+                [r for r in db.select_all("resumes", user_id=user_id) if not r.get("is_original")],
+                duplicates_flagged=search_res.get("duplicates_flagged", 0),
+                excluded_count=search_res.get("excluded_count", 0),
+            )
+            action_data["agent_steps"] = [
+                {"agent": "Job Hunter", "status": "completed", "detail": f"Saved {search_res['total_found']} eligible listings ({search_res.get('excluded_count', 0)} senior/ineligible filtered)."},
+                {"agent": "Job Matcher", "status": "completed", "detail": f"Ranked {len(scored)} jobs against your resume ({strong} Strong, {good} Good)."},
+                {"agent": "HR Radar", "status": "completed", "detail": f"Automatically scanned & matched {hr_found} hiring/networking signal(s)."},
+                {"agent": "Master Orchestrator", "status": "awaiting_approval", "detail": "Waiting for you to select jobs or approve HR outreach."},
+            ]
+            action_data["jobs"] = [_serialize_job_card(j) for j in scored[:50]]
+
+        elif intent == "hr_radar_discover":
+            aid = _log_activity(user_id, "HR Radar", command, "running", 35, "Searching public HR/recruiter posts...")
+            rad_res = await discover_hr_posts(
+                user_id=user_id,
+                role_query=params.get("role_query") or "Python Developer OR Data Analyst OR MERN",
+                location=params.get("location") or "India",
+                limit=10,
+                conversation_id=conv_id or None,
+            )
+            _finish_activity(aid, user_id, "completed", f"Discovered {rad_res['count']} public HR/networking post(s).")
+            posts = rad_res.get("posts") or []
+            if posts:
+                lines = [
+                    f"- **{p['author_name']}** ({p['category']} · {p['relevance_score']}% match) — *{p['recommended_strategy']}* ([Post]({p['post_url']}))"
+                    for p in posts[:8]
+                ]
+                reply = (
+                    f"HR Radar scanned public LinkedIn hiring/networking signals (**{rad_res['count']}** found).\n\n"
+                    + "\n".join(lines)
+                    + "\n\nOpen the **HR Radar** tab below to review each post, tailored Connection Request / DM / Email drafts, and approve before sending."
+                )
+            else:
+                reply = (
+                    f"HR Radar checked public LinkedIn post search ({rad_res['source_status'].get('message', '')}), and 0 matching public posts were indexed right now.\n\n"
+                    f"Tip: You can paste any LinkedIn HR post directly into **HR Radar → Analyze LinkedIn Post** or ask `@CareerPilot analyze this LinkedIn HR post: ...`."
+                )
+            action_data["hr_radar_count"] = len(posts)
+            action_data["route"] = "/"
+
+        elif intent == "hr_radar_analyze":
+            raw_post = re.sub(r"^.*?analyze\s+(?:this\s+)?(?:linkedin\s+)?(?:hr\s+)?post\s*:?\s*", "", command, flags=re.I).strip() or command
+            aid = _log_activity(user_id, "HR Radar", "Analyze HR post & recommend First Contact Strategy", "running", 40)
+            post = await analyze_hr_post(user_id=user_id, raw_text=raw_post, conversation_id=conv_id or None)
+            _finish_activity(aid, user_id, "awaiting_approval", f"Classified post as {post['category']} ({post['relevance_score']}% relevance).")
+            reply = (
+                f"**HR Post Analysis ({post['category']}) — {post['relevance_score']}% Relevance**\n\n"
+                f"- **Hiring Intent:** {post['hiring_intent']}\n"
+                f"- **Matching Skills:** {', '.join(post.get('matching_skills') or []) or 'See details'}\n"
+                f"- **Missing Skills (not fabricated):** {', '.join(post.get('missing_skills') or []) or 'None'}\n"
+                f"- **Recommended First Contact Strategy:** {post['recommended_strategy']}\n"
+                f"- **Next Actions:** {', '.join(post.get('recommended_actions') or [])}\n"
+                f"- **Why:** {post['strategy_explanation']}\n\n"
+                f"**Prepared Connection Request:**\n> {post['connection_note']}\n\n"
+                f"Review DM, Email, Comment, and approve in the **HR Radar** tab."
+            )
+            action_data["post_id"] = post["id"]
+            action_data["route"] = "/"
+
+        elif intent == "strategy_advice":
+            sel = target_jobs[0] if target_jobs else None
+            if not sel:
+                radar_posts = list_hr_radar_posts(user_id, conv_id or None)
+                if radar_posts:
+                    top_p = radar_posts[0]
+                    reply = (
+                        f"**Recommended HR Contact First ({top_p['author_name']} — {top_p['category']}):**\n"
+                        f"- **Strategy:** {top_p['recommended_strategy']}\n"
+                        f"- **Actions:** {', '.join(top_p.get('recommended_actions') or [])}\n"
+                        f"- **Explanation:** {top_p['strategy_explanation']}"
+                    )
+                else:
+                    reply = "Discover or select a job (or analyze an HR post) first so I can recommend whether to apply first, email HR first, or ask for a referral."
+            else:
+                j_contacts = [c for c in db.select_all("referral_contacts", user_id=user_id) if c.get("job_id") == sel["id"] or (c.get("company") or "").lower() == (sel.get("company") or "").lower()]
+                st = recommend_job_outreach_strategy(sel, j_contacts)
+                top_c = j_contacts[0] if j_contacts else None
+                reply = (
+                    f"**Decision for {sel['title']} at {sel['company']}: {st['strategy_code']} — {st['strategy_name']}**\n\n"
+                    f"- **Apply Before Contacting HR?:** {'Yes' if st['apply_before_contacting_hr'] else 'No — reach out first'}\n"
+                    f"- **Email Appropriate?:** {'Yes (' + (top_c.get('email') or 'public address') + ')' if st['email_appropriate'] and top_c else 'Not yet (no verified email — use LinkedIn Connect/DM or apply on portal)'}\n"
+                    f"- **Attach Resume?:** {'Yes (tailored PDF)' if st['attach_resume'] else 'Not on initial connection request'}\n"
+                    f"- **First Action:** {st['first_action']}\n"
+                    f"- **Why:** {st['why']}\n"
+                    f"- **No-Response Plan:** {st['no_response_plan']}"
+                )
+            action_data["route"] = "/"
+
+        elif intent == "batch_prepare_top":
+            top_n = min(10, int(params.get("count") or 10))
+            candidates = sorted(all_jobs, key=lambda x: x.get("match_score", 0), reverse=True)[:top_n]
+            if not candidates:
+                reply = "No jobs discovered in this conversation yet. Run a search first (e.g., `@CareerPilot find 30 Python jobs`)."
+            else:
+                aid = _log_activity(user_id, "CareerPilot", command, "running", 20, f"Preparing packages for top {len(candidates)} jobs...")
+                orig_resumes = db.select_all("resumes", user_id=user_id, filters={"is_original": True})
+                conv_res_id = (conv or {}).get("resume_id") or ((conv or {}).get("workflow_state") or {}).get("resume_id")
+                base_resume = next((r for r in orig_resumes if r["id"] == conv_res_id), None) or (orig_resumes[0] if orig_resumes else None)
+                prep_count = 0
+                for j in candidates:
+                    db.update_by_id("jobs", j["id"], user_id, {"selected": True, "application_status": "Shortlisted"})
+                    if conv_id:
+                        db.append_conv_state_ids(user_id, conv_id, "shortlisted_job_ids", [j["id"]])
+                    comp_res = await research_company_and_contacts(user_id, j, conversation_id=conv_id or None)
+                    cust = await customize_resume_for_job(user_id, j, base_resume) if base_resume else None
+                    await generate_application_package(user_id, j, cust, comp_res.get("company"))
+                    if conv_id and cust:
+                        db.append_conv_state_ids(user_id, conv_id, "customized_resume_ids", [cust["id"]])
+                    prep_count += 1
+                _finish_activity(aid, user_id, "awaiting_approval", f"Prepared top {prep_count} job packages.")
+                reply = f"Prepared complete application packages (company research, tailored resumes, cover letters, and form data) for your top **{prep_count}** matching jobs. Review them in **Apply & Status** and **HR & Contacts**."
+            action_data["route"] = "/"
+
+        elif intent == "filter_jobs":
+            min_s = int(params.get("min_score") or 0)
+            fresh_only = bool(params.get("fresh_24h"))
+            ref_only = bool(params.get("referral_only"))
+            wm_f = (params.get("work_mode") or "").lower()
+            max_yrs = params.get("max_years")
+            matched_list = []
+            for j in all_jobs:
+                mb = j.get("match_breakdown") or {}
+                v2 = mb.get("v2_meta") or {}
+                fb = v2.get("freshness_bucket") or ""
+                if min_s and int(j.get("match_score") or 0) < min_s:
+                    continue
+                if fresh_only and "24 hours" not in fb:
+                    continue
+                if wm_f and wm_f not in (j.get("work_mode") or "").lower() and wm_f not in (j.get("location") or "").lower():
+                    continue
+                if max_yrs is not None:
+                    m_yr = re.search(r"(\d+)", str(j.get("experience_required") or ""))
+                    if m_yr and int(m_yr.group(1)) > max_yrs:
+                        continue
+                if ref_only:
+                    st = recommend_job_outreach_strategy(j, [])
+                    if st["strategy_code"] not in ("Strategy C", "Strategy D") and "greenhouse" not in (j.get("source") or "").lower():
+                        continue
+                matched_list.append(j)
+            lines = [
+                f"- **{j['title']}** @ {j['company']} — **{j.get('match_score', 0)}%** · {(j.get('match_breakdown') or {}).get('priority_tier', '')} ([Apply]({j.get('application_url')}))"
+                for j in matched_list[:15]
+            ]
+            reply = (
+                f"Found **{len(matched_list)}** job(s) matching your filter in this conversation:\n\n"
+                + ("\n".join(lines) if lines else "No jobs in this conversation matched all filter criteria cleanly.")
+            )
+            action_data["jobs"] = [_serialize_job_card(j) for j in matched_list[:30]]
+            action_data["route"] = "/"
+
+        elif intent == "analyze_resume":
+            res_out = await analyze_profile_and_resume(user_id)
+            an = res_out["analysis"]
+            if conv_id:
+                db.update_conversation(user_id, conv_id, {"workflow_state": {"analysis": an}})
+            reply = (
+                f"**Resume & Profile Analysis Completed**\n\n"
+                f"- **Skills Detected ({len(an['skills_detected'])}):** {', '.join(an['skills_detected'][:15]) or 'None detected'}\n"
+                f"- **Missing / Weak Keywords:** {', '.join(an['missing_or_weak_keywords'][:10]) or 'None'}\n"
+                f"- **Relevant Roles:** {', '.join(an['relevant_job_roles'])}\n\n"
+                f"**Suggestions:**\n" + "\n".join(f"- {s}" for s in an["resume_improvement_suggestions"])
+            )
+            action_data["agent_steps"] = [
+                {"agent": "Resume Analysis Agent", "status": "completed", "detail": f"Identified {len(an['skills_detected'])} skills and {len(an['missing_or_weak_keywords'])} keyword gaps."},
+            ]
+            action_data["route"] = "/"
+
+        elif intent == "match_jobs":
+            aid = _log_activity(user_id, "Job Matcher", command, "running", 40, "Evaluating jobs against your resume...")
+            scored = await score_jobs_for_user(user_id, [j["id"] for j in all_jobs] if conv else None)
+            _finish_activity(aid, user_id, "completed", f"Ranked {len(scored)} jobs.")
+            reply = f"Scored and ranked **{len(scored)}** jobs in this conversation against your uploaded resume and preferences."
+            action_data["route"] = "/"
+
+        elif intent == "research_companies":
+            if not target_jobs:
+                reply = "You don't have any discovered or selected jobs in this conversation yet. Try asking CareerPilot to find jobs first!"
+            else:
+                aid = _log_activity(user_id, "Company Researcher", command, "running", 30, f"Researching {len(target_jobs)} companies & HR contacts...")
+                companies_done = 0
+                contacts_found = 0
+                find_more_flag = bool(params.get("find_more"))
+                for j in target_jobs[:6]:
+                    res = await research_company_and_contacts(user_id, j, find_more=find_more_flag, conversation_id=conv_id or None)
+                    if res.get("company"):
+                        companies_done += 1
+                    contacts_found += len(res.get("new_contacts") or [])
+                _finish_activity(aid, user_id, "awaiting_approval", f"Researched {companies_done} companies and discovered {contacts_found} public HR/referral contacts.")
+                reply = (
+                    f"Company & HR Researcher finished researching **{companies_done}** company/companies and found **{contacts_found}** new public HR & referral contacts.\n\n"
+                    f"Review and click **Approve Contact** directly under each selected job card before generating cold emails."
+                )
+                action_data["route"] = "/"
+
+        elif intent == "customize_resume":
+            if not target_jobs:
+                reply = "Please select at least one job in this conversation first before customizing your resume."
+            else:
+                aid = _log_activity(user_id, "Resume Studio", command, "running", 30, f"Tailoring resume for {len(target_jobs)} selected job(s)...")
+                conv_res_id = (conv or {}).get("resume_id") or ((conv or {}).get("workflow_state") or {}).get("resume_id")
+                base_resume = db.select_one("resumes", id=conv_res_id, user_id=user_id) if conv_res_id else None
+                created = []
+                for j in target_jobs[:8]:
+                    r = await customize_resume_for_job(user_id, j, base_resume)
+                    created.append(r)
+                if conv_id and created:
+                    db.append_conv_state_ids(user_id, conv_id, "customized_resume_ids", [r["id"] for r in created])
+                _finish_activity(aid, user_id, "awaiting_approval", f"Generated {len(created)} tailored resume(s) preserving original formatting.")
+                reply = (
+                    f"Resume Studio generated **{len(created)}** customized resume version(s) (both PDF and DOCX) without inventing any facts.\n\n"
+                    f"Review, edit, download, or approve them right inside this workspace's **Customized Resumes** section."
+                )
+                action_data["route"] = "/"
+
+        elif intent == "prepare_outreach":
+            if conv:
+                c_ids = set((conv.get("workflow_state") or {}).get("approved_contact_ids") or [])
+                all_c = db.select_all("referral_contacts", user_id=user_id)
+                approved_contacts = [c for c in all_c if c["id"] in c_ids or (c["id"] in set((conv.get("workflow_state") or {}).get("contact_ids") or []) and c.get("approval_status") == "approved")]
+            else:
+                approved_contacts = db.select_all("referral_contacts", user_id=user_id, filters={"approval_status": "approved"})
+            if not approved_contacts:
+                reply = "No approved HR or referral contacts found in this conversation yet. Approve at least one contact under your selected jobs first."
+            else:
+                aid = _log_activity(user_id, "Outreach Agent", command, "running", 35, "Generating personalized cold & referral email drafts...")
+                drafted = []
+                for c in approved_contacts[:8]:
+                    job = db.select_one("jobs", id=c.get("job_id"), user_id=user_id) or (target_jobs[0] if target_jobs else None)
+                    if not job:
+                        continue
+                    cust_r = [r for r in db.select_all("resumes", user_id=user_id, filters={"job_id": job["id"]}) if not r.get("is_original")]
+                    d = await generate_outreach_drafts(user_id, job, c, cust_r[0] if cust_r else None)
+                    drafted.append(d["id"])
+                if conv_id and drafted:
+                    db.append_conv_state_ids(user_id, conv_id, "outreach_ids", drafted)
+                _finish_activity(aid, user_id, "awaiting_approval", f"Drafted {len(drafted)} personalized email package(s) awaiting user approval.")
+                reply = (
+                    f"Cold Email & Outreach Agent drafted **{len(drafted)}** personalized email + LinkedIn package(s) attached to each job's customized resume.\n\n"
+                    f"Review, edit, create Gmail drafts, or explicitly approve & send in the **Cold Email Drafts** tab below."
+                )
+                action_data["route"] = "/"
+
+        elif intent == "interview_prep":
+            comp_hint = (params.get("company_hint") or "").lower()
+            chosen_job = None
+            if comp_hint and all_jobs:
+                chosen_job = next((j for j in all_jobs if comp_hint in (j.get("company") or "").lower()), None)
+            chosen_job = chosen_job or (target_jobs[0] if target_jobs else None)
+            if not chosen_job:
+                reply = "Select or discover a job in this conversation first so I can personalize your interview prep kit!"
+            else:
+                aid = _log_activity(user_id, "Interview Coach", command, "running", 40, f"Building interview prep kit for {chosen_job['title']}...")
+                session = await generate_interview_prep_kit(user_id, chosen_job)
+                if conv_id:
+                    db.append_conv_state_ids(user_id, conv_id, "interview_ids", [session["id"]])
+                _finish_activity(aid, user_id, "completed", f"Prep kit ready for {chosen_job['title']} @ {chosen_job['company']}.")
+                reply = (
+                    f"Interview Coach created a dedicated preparation kit for **{chosen_job['title']}** at **{chosen_job['company']}**.\n\n"
+                    f"Open the **Interview Preparation** tab in this conversation to study Q&A or start a 1-on-1 Mock Interview."
+                )
+                action_data["session_id"] = session["id"]
+                action_data["route"] = "/"
+
+        else:
+            profile = db.select_one("profiles", id=user_id) or {}
+            prefs = db.select_one("job_preferences", user_id=user_id) or {}
+            ctx = context or {}
+            sel_job = None
+            if ctx.get("selected_job_id"):
+                sel_job = db.select_one("jobs", id=ctx["selected_job_id"], user_id=user_id)
+            if not sel_job and target_jobs:
+                sel_job = target_jobs[0]
+            sel_company = (
+                db.select_one("companies", user_id=user_id, name=sel_job.get("company", ""))
+                if sel_job
+                else None
+            )
+            stats = {
+                "jobs": len(all_jobs),
+                "shortlisted": len(selected_jobs),
+                "companies": len(db.select_all("companies", user_id=user_id)),
+                "contacts": len(db.select_all("referral_contacts", user_id=user_id)),
+                "current_stage": ctx.get("current_stage", "overview"),
+            }
+            try:
+                res = await llm_service.generate_text(
+                    user_id=user_id,
+                    prompt=(
+                        f"Current workflow stage: {ctx.get('current_stage', 'unknown')} ({ctx.get('current_route', '/')})\n"
+                        f"User profile skills: {profile.get('skills', [])}\n"
+                        f"User preferences: {prefs}\n"
+                        f"Active/Selected Job context: {json.dumps(sel_job) if sel_job else 'None'}\n"
+                        f"Active Company context: {json.dumps(sel_company) if sel_company else 'None'}\n"
+                        f"Workspace stats: {stats}\n"
+                        f"User question: {command}\n\n"
+                        "Answer directly and accurately using ONLY the real data above. Do not invent job details, contacts, or match numbers."
+                    ),
+                    system_instruction="You are CareerPilot AI, a context-aware personal multi-agent career assistant.",
+                )
+                reply = res["text"]
+            except (LLMNotConfiguredError, LLMQuotaError) as exc:
+                low_cmd = command.lower()
+                if sel_job and ("match" in low_cmd or "%" in low_cmd or "score" in low_cmd):
+                    bd = sel_job.get("match_breakdown") or {}
+                    reply = (
+                        f"**Match Breakdown for {sel_job.get('title')} at {sel_job.get('company')} ({sel_job.get('match_score')}%):**\n"
+                        f"- **Technical Skills:** {bd.get('skills_score', 'N/A')}/35 (Matching: {', '.join(sel_job.get('matching_skills') or []) or 'None'})\n"
+                        f"- **Experience:** {bd.get('experience_score', 'N/A')}/20 | **Projects:** {bd.get('projects_score', 'N/A')}/15\n"
+                        f"- **Education:** {bd.get('education_score', 'N/A')}/10 | **Location/Mode:** {bd.get('location_score', 'N/A')}/10 | **Other:** {bd.get('other_score', 'N/A')}/10\n"
+                        f"- **Missing Skills:** {', '.join(sel_job.get('missing_skills') or []) or 'None'}\n"
+                        f"- **Reason:** {sel_job.get('why_suitable', '')}"
+                    )
+                elif sel_company and "company" in low_cmd:
+                    reply = (
+                        f"**{sel_company.get('name')}**\n\n"
+                        f"{sel_company.get('overview') or 'Overview not yet gathered.'}\n\n"
+                        f"- **Tech Stack:** {', '.join(sel_company.get('tech_stack') or []) or 'Not listed'}"
+                    )
+                elif "missing skill" in low_cmd or "skill" in low_cmd:
+                    ms = sel_job.get("missing_skills", []) if sel_job else []
+                    reply = (
+                        f"**Your Verified Skills:** {', '.join(profile.get('skills') or []) or 'Upload a resume first'}\n"
+                        + (f"\n**Missing Skills for {sel_job.get('title')}:** {', '.join(ms) or 'None'}" if sel_job else "")
+                    )
+                else:
+                    reply = (
+                        f"Hello! I'm **CareerPilot**. You are currently at stage **{ctx.get('current_stage', 'Overview')}**.\n\n"
+                        f"Commands you can ask anytime:\n"
+                        f"- `@CareerPilot find 15 Python Developer jobs in India`\n"
+                        f"- `@CareerPilot analyze my resume`\n"
+                        f"- `Why did this job get a {sel_job.get('match_score', 75) if sel_job else 75}% match?`\n"
+                        f"- `@CareerPilot research companies for my shortlisted jobs`\n"
+                        f"- `@CareerPilot prepare me for my technical interview`\n\n"
+                        f"_Note: Add a free Gemini API key in Settings for full conversational AI ({exc})._"
+                    )
+
+        _finish_activity(master_aid, user_id, "completed", f"Handled command ({intent}).", action_data)
+        db.upsert(
+            "notifications",
+            {
+                "id": str(uuid.uuid4()),
+                "user_id": user_id,
+                "title": f"CareerPilot: {intent.replace('_', ' ').title()}",
+                "message": reply.splitlines()[0][:180],
+                "kind": "success",
+                "read": False,
+                "action_url": action_data.get("route", "/"),
+                "created_at": utc_now(),
+            },
+        )
+    except Exception as exc:
+        _finish_activity(master_aid, user_id, "failed", str(exc))
+        reply = f"CareerPilot encountered an issue: {exc}"
+
+    assistant_msg = db.upsert(
+        "chat_messages",
+        {
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "role": "assistant",
+            "content": reply,
+            "metadata": action_data,
+            "created_at": utc_now(),
+        },
+    )
+    return {"message": assistant_msg, "action_data": action_data}

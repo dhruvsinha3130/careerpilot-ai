@@ -1,0 +1,827 @@
+import json
+import sqlite3
+import uuid
+import hashlib
+import secrets
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+import httpx
+
+from .config import DB_PATH, STORAGE_DIR, settings
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def hash_password(password: str, salt: Optional[str] = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120000)
+    return f"{salt}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    if "$" not in stored:
+        return False
+    salt, expected = stored.split("$", 1)
+    return secrets.compare_digest(hash_password(password, salt), f"{salt}${expected}")
+
+
+class DatabaseService:
+    """
+    Unified persistence layer:
+    - Primary production backend: Supabase PostgreSQL (PostgREST) + Supabase Storage ('resumes' bucket).
+    - Development/test local mode: SQLite + local disk ONLY when APP_ENV != 'production' and Supabase is not configured.
+    - Never silently falls back to SQLite when APP_ENV == 'production'.
+    """
+
+    def __init__(self) -> None:
+        if not settings.supabase_configured and not settings.is_production:
+            self._init_sqlite()
+        self._http = httpx.Client(timeout=15.0)
+
+    def _ensure_mode(self) -> str:
+        if settings.supabase_configured:
+            return "supabase"
+        if settings.is_production:
+            raise RuntimeError(
+                "Supabase is not configured. In production (APP_ENV=production), "
+                "SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY are required."
+            )
+        return "local_sqlite"
+
+    @property
+    def active_mode(self) -> str:
+        if settings.supabase_configured:
+            return "supabase"
+        if settings.is_production:
+            return "misconfigured_production"
+        return "local_sqlite"
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_sqlite(self) -> None:
+        with self._conn() as conn:
+            conn.executescript(
+                """
+                create table if not exists local_users (
+                    id text primary key,
+                    email text unique not null,
+                    password_hash text not null,
+                    full_name text default '',
+                    created_at text not null
+                );
+                create table if not exists profiles (
+                    id text primary key,
+                    email text default '',
+                    full_name text default '',
+                    phone text default '',
+                    location text default '',
+                    linkedin_url text default '',
+                    github_url text default '',
+                    portfolio_url text default '',
+                    headline text default '',
+                    summary text default '',
+                    skills text default '[]',
+                    experience text default '[]',
+                    education text default '[]',
+                    projects text default '[]',
+                    certifications text default '[]',
+                    updated_at text
+                );
+                create table if not exists job_preferences (
+                    id text primary key,
+                    user_id text unique not null,
+                    target_roles text default '[]',
+                    skills text default '[]',
+                    preferred_locations text default '[]',
+                    experience_level text default 'entry',
+                    expected_salary text default '',
+                    work_mode text default 'any',
+                    employment_type text default 'full-time',
+                    additional_requirements text default '',
+                    updated_at text
+                );
+                create table if not exists jobs (
+                    id text primary key,
+                    user_id text not null,
+                    external_id text not null,
+                    title text not null,
+                    company text not null,
+                    location text default '',
+                    work_mode text default '',
+                    employment_type text default '',
+                    salary text default '',
+                    experience_required text default '',
+                    posted_date text default '',
+                    source text not null,
+                    application_url text not null,
+                    description text default '',
+                    required_skills text default '[]',
+                    is_duplicate integer default 0,
+                    is_expired integer default 0,
+                    selected integer default 0,
+                    match_score integer default 0,
+                    match_category text default 'Potential Match',
+                    match_breakdown text default '{}',
+                    why_suitable text default '',
+                    matching_skills text default '[]',
+                    missing_skills text default '[]',
+                    potential_concerns text default '[]',
+                    application_status text default 'Discovered',
+                    status_history text default '[]',
+                    notes text default '',
+                    discovered_at text,
+                    updated_at text,
+                    unique(user_id, external_id)
+                );
+                create table if not exists resumes (
+                    id text primary key,
+                    user_id text not null,
+                    job_id text,
+                    parent_resume_id text,
+                    is_original integer default 0,
+                    version integer default 1,
+                    title text default '',
+                    file_name text not null,
+                    file_type text not null,
+                    original_storage_path text default '',
+                    customized_docx_path text default '',
+                    customized_pdf_path text default '',
+                    extracted_text text default '',
+                    structured_data text default '{}',
+                    changes_summary text default '[]',
+                    ats_keywords_matched text default '[]',
+                    status text default 'uploaded',
+                    created_at text,
+                    updated_at text
+                );
+                create table if not exists companies (
+                    id text primary key,
+                    user_id text not null,
+                    name text not null,
+                    website text default '',
+                    industry text default '',
+                    overview text default '',
+                    products_services text default '',
+                    engineering_team_info text default '',
+                    tech_stack text default '[]',
+                    recent_news text default '[]',
+                    source_urls text default '[]',
+                    researched_at text,
+                    unique(user_id, name)
+                );
+                create table if not exists referral_contacts (
+                    id text primary key,
+                    user_id text not null,
+                    company_id text,
+                    job_id text,
+                    name text not null,
+                    designation text default '',
+                    company text not null,
+                    department text default '',
+                    linkedin_url text default '',
+                    email text default '',
+                    email_verification_status text default 'not_found',
+                    relevance_reason text default '',
+                    source_url text default '',
+                    approval_status text default 'pending',
+                    created_at text
+                );
+                create table if not exists outreach_messages (
+                    id text primary key,
+                    user_id text not null,
+                    job_id text,
+                    contact_id text,
+                    resume_id text,
+                    email_subject text default '',
+                    email_body text default '',
+                    linkedin_connection_note text default '',
+                    linkedin_referral_message text default '',
+                    follow_up_message text default '',
+                    gmail_draft_id text default '',
+                    gmail_message_id text default '',
+                    status text default 'Drafted',
+                    follow_up_date text default '',
+                    created_at text,
+                    updated_at text
+                );
+                create table if not exists interview_sessions (
+                    id text primary key,
+                    user_id text not null,
+                    job_id text,
+                    mode text default 'prep_kit',
+                    prep_kit text default '{}',
+                    messages text default '[]',
+                    average_score real default 0,
+                    created_at text,
+                    updated_at text
+                );
+                create table if not exists agent_activities (
+                    id text primary key,
+                    user_id text not null,
+                    agent_name text not null,
+                    command text default '',
+                    status text default 'running',
+                    progress integer default 0,
+                    summary text default '',
+                    details text default '{}',
+                    started_at text,
+                    completed_at text
+                );
+                create table if not exists chat_messages (
+                    id text primary key,
+                    user_id text not null,
+                    role text not null,
+                    content text not null,
+                    metadata text default '{}',
+                    created_at text
+                );
+                create table if not exists saved_searches (
+                    id text primary key,
+                    user_id text not null,
+                    query text not null,
+                    filters text default '{}',
+                    source_status text default '{}',
+                    results_count integer default 0,
+                    created_at text
+                );
+                create table if not exists notifications (
+                    id text primary key,
+                    user_id text not null,
+                    title text not null,
+                    message text not null,
+                    kind text default 'info',
+                    read integer default 0,
+                    action_url text default '',
+                    created_at text
+                );
+                create table if not exists conversations (
+                    id text primary key,
+                    user_id text not null,
+                    title text not null default 'New Job Search',
+                    resume_id text default '',
+                    preferences text default '{}',
+                    workflow_state text default '{}',
+                    created_at text,
+                    updated_at text
+                );
+                create table if not exists user_settings (
+                    user_id text primary key,
+                    gemini_api_key text default '',
+                    gemini_model text default '',
+                    groq_api_key text default '',
+                    groq_model text default 'llama-3.3-70b-versatile',
+                    supabase_url text default '',
+                    supabase_anon_key text default '',
+                    supabase_service_role_key text default '',
+                    google_client_id text default '',
+                    google_client_secret text default '',
+                    gmail_tokens text default '{}',
+                    gmail_email text default '',
+                    updated_at text
+                );
+                """
+            )
+
+    JSON_FIELDS = {
+        "skills", "experience", "education", "projects", "certifications",
+        "target_roles", "preferred_locations", "required_skills", "match_breakdown",
+        "matching_skills", "missing_skills", "potential_concerns", "status_history",
+        "structured_data", "changes_summary", "ats_keywords_matched", "tech_stack",
+        "recent_news", "source_urls", "prep_kit", "messages", "details", "metadata",
+        "filters", "source_status", "gmail_tokens", "preferences", "workflow_state",
+    }
+    BOOL_FIELDS = {"is_duplicate", "is_expired", "selected", "is_original", "read"}
+
+    SUPABASE_USER_SETTINGS_COLS = {
+        "user_id", "gemini_api_key", "gemini_model", "groq_api_key", "groq_model",
+        "google_client_id", "google_client_secret", "gmail_tokens", "gmail_email", "updated_at",
+    }
+
+    def _serialize_sqlite(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in data.items():
+            if k in self.JSON_FIELDS and not isinstance(v, str):
+                out[k] = json.dumps(v)
+            elif k in self.BOOL_FIELDS:
+                out[k] = 1 if v else 0
+            else:
+                out[k] = v
+        return out
+
+    def _deserialize_row(self, row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if row is None:
+            return None
+        d = dict(row)
+        for k in self.JSON_FIELDS:
+            if k in d and isinstance(d[k], str):
+                try:
+                    d[k] = json.loads(d[k])
+                except Exception:
+                    pass
+        for k in self.BOOL_FIELDS:
+            if k in d:
+                d[k] = bool(d[k])
+        return d
+
+    def get_effective_supabase(self, user_id: Optional[str] = None) -> Dict[str, str]:
+        url = settings.SUPABASE_URL
+        anon = settings.SUPABASE_ANON_KEY
+        srv = settings.SUPABASE_SERVICE_ROLE_KEY
+        if user_id and not settings.supabase_configured:
+            s = self.get_user_settings_raw(user_id)
+            if s:
+                url = s.get("supabase_url") or url
+                anon = s.get("supabase_anon_key") or anon
+                srv = s.get("supabase_service_role_key") or srv
+        return {"url": url.rstrip("/"), "anon_key": anon, "service_key": srv}
+
+    def _sb_headers(self, prefer: str = "return=representation") -> Dict[str, str]:
+        return {
+            "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+            "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+            "Content-Type": "application/json",
+            "Prefer": prefer,
+        }
+
+    def _sb_clean_payload(self, table: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        payload = dict(data)
+        if table == "user_settings":
+            payload = {k: v for k, v in payload.items() if k in self.SUPABASE_USER_SETTINGS_COLS}
+        return payload
+
+    # ---------- CRUD Operations ----------
+    def select_all(
+        self,
+        table: str,
+        user_id: Optional[str] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        order_by: Optional[str] = None,
+        desc: bool = True,
+    ) -> List[Dict[str, Any]]:
+        mode = self._ensure_mode()
+        if mode == "supabase":
+            params: Dict[str, str] = {"select": "*"}
+            if user_id is not None:
+                col = "id" if table == "profiles" else "user_id"
+                params[col] = f"eq.{user_id}"
+            if filters:
+                for k, v in filters.items():
+                    val = str(v).lower() if isinstance(v, bool) else str(v)
+                    params[k] = f"eq.{val}"
+            if order_by:
+                params["order"] = f"{order_by}.{'desc' if desc else 'asc'}"
+            r = self._http.get(
+                f"{settings.SUPABASE_URL}/rest/v1/{table}",
+                headers=self._sb_headers(),
+                params=params,
+            )
+            r.raise_for_status()
+            return [self._deserialize_row(item) for item in r.json()]  # type: ignore
+
+        clauses = []
+        sql_params: List[Any] = []
+        if user_id is not None:
+            col = "id" if table == "profiles" else "user_id"
+            clauses.append(f"{col} = ?")
+            sql_params.append(user_id)
+        if filters:
+            for k, v in filters.items():
+                clauses.append(f"{k} = ?")
+                sql_params.append(1 if (k in self.BOOL_FIELDS and isinstance(v, bool)) else v)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = f"ORDER BY {order_by} {'DESC' if desc else 'ASC'}" if order_by else ""
+        sql = f"SELECT * FROM {table} {where} {order}"
+        with self._conn() as conn:
+            rows = conn.execute(sql, sql_params).fetchall()
+        return [self._deserialize_row(dict(r)) for r in rows if r is not None]  # type: ignore
+
+    def select_one(self, table: str, **filters: Any) -> Optional[Dict[str, Any]]:
+        mode = self._ensure_mode()
+        if mode == "supabase":
+            params: Dict[str, str] = {"select": "*", "limit": "1"}
+            for k, v in filters.items():
+                val = str(v).lower() if isinstance(v, bool) else str(v)
+                params[k] = f"eq.{val}"
+            r = self._http.get(
+                f"{settings.SUPABASE_URL}/rest/v1/{table}",
+                headers=self._sb_headers(),
+                params=params,
+            )
+            r.raise_for_status()
+            rows = r.json()
+            return self._deserialize_row(rows[0]) if rows else None
+
+        clauses = [f"{k} = ?" for k in filters.keys()]
+        params_list = [1 if (k in self.BOOL_FIELDS and isinstance(v, bool)) else v for k, v in filters.items()]
+        sql = f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} LIMIT 1"
+        with self._conn() as conn:
+            row = conn.execute(sql, params_list).fetchone()
+        return self._deserialize_row(dict(row)) if row else None
+
+    def upsert(self, table: str, data: Dict[str, Any], conflict_cols: List[str] = None) -> Dict[str, Any]:
+        mode = self._ensure_mode()
+        conflict_cols = conflict_cols or ["id"]
+        if "id" not in data and table not in ("profiles", "user_settings"):
+            data["id"] = str(uuid.uuid4())
+
+        if mode == "supabase":
+            payload = self._sb_clean_payload(table, data)
+            on_conflict = ",".join(conflict_cols)
+            r = self._http.post(
+                f"{settings.SUPABASE_URL}/rest/v1/{table}",
+                params={"on_conflict": on_conflict},
+                headers=self._sb_headers("resolution=merge-duplicates,return=representation"),
+                json=payload,
+            )
+            r.raise_for_status()
+            rows = r.json()
+            return self._deserialize_row(rows[0]) if rows else payload
+
+        ser = self._serialize_sqlite(data)
+        cols = list(ser.keys())
+        placeholders = ", ".join(["?"] * len(cols))
+        updates = ", ".join([f"{c} = excluded.{c}" for c in cols if c not in conflict_cols])
+        conflict = ", ".join(conflict_cols)
+        if updates:
+            sql = f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders}) ON CONFLICT({conflict}) DO UPDATE SET {updates}"
+        else:
+            sql = f"INSERT OR IGNORE INTO {table} ({', '.join(cols)}) VALUES ({placeholders})"
+        with self._conn() as conn:
+            conn.execute(sql, [ser[c] for c in cols])
+            conn.commit()
+        where = {c: ser[c] for c in conflict_cols if c in ser}
+        return self.select_one(table, **where) or data
+
+    def update_by_id(self, table: str, record_id: str, user_id: str, updates: Dict[str, Any], id_col: str = "id") -> Optional[Dict[str, Any]]:
+        mode = self._ensure_mode()
+        if mode == "supabase":
+            payload = self._sb_clean_payload(table, updates)
+            if not payload:
+                return self.select_one(table, **{id_col: record_id})
+            owner_col = "id" if table == "profiles" else "user_id"
+            r = self._http.patch(
+                f"{settings.SUPABASE_URL}/rest/v1/{table}",
+                params={id_col: f"eq.{record_id}", owner_col: f"eq.{user_id}"},
+                headers=self._sb_headers("return=representation"),
+                json=payload,
+            )
+            r.raise_for_status()
+            rows = r.json()
+            return self._deserialize_row(rows[0]) if rows else None
+
+        ser = self._serialize_sqlite(updates)
+        if not ser:
+            return self.select_one(table, **{id_col: record_id})
+        assigns = ", ".join([f"{k} = ?" for k in ser.keys()])
+        owner_col = "id" if table == "profiles" else "user_id"
+        sql = f"UPDATE {table} SET {assigns} WHERE {id_col} = ? AND {owner_col} = ?"
+        with self._conn() as conn:
+            conn.execute(sql, [*ser.values(), record_id, user_id])
+            conn.commit()
+        return self.select_one(table, **{id_col: record_id})
+
+    def delete_by_id(self, table: str, record_id: str, user_id: str) -> bool:
+        mode = self._ensure_mode()
+        owner_col = "id" if table == "profiles" else "user_id"
+        if mode == "supabase":
+            r = self._http.delete(
+                f"{settings.SUPABASE_URL}/rest/v1/{table}",
+                params={"id": f"eq.{record_id}", owner_col: f"eq.{user_id}"},
+                headers=self._sb_headers("return=representation"),
+            )
+            r.raise_for_status()
+            return len(r.json()) > 0
+
+        with self._conn() as conn:
+            cur = conn.execute(f"DELETE FROM {table} WHERE id = ? AND {owner_col} = ?", (record_id, user_id))
+            conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Domain Helpers ----------
+    def get_user_settings_raw(self, user_id: str) -> Dict[str, Any]:
+        row = self.select_one("user_settings", user_id=user_id)
+        if not row:
+            return {
+                "user_id": user_id,
+                "gemini_api_key": "",
+                "gemini_model": "",
+                "groq_api_key": "",
+                "groq_model": "llama-3.3-70b-versatile",
+                "supabase_url": "",
+                "supabase_anon_key": "",
+                "supabase_service_role_key": "",
+                "google_client_id": "",
+                "google_client_secret": "",
+                "gmail_tokens": {},
+                "gmail_email": "",
+            }
+        return row
+
+    # ---------- File Storage (Supabase Storage 'resumes' bucket OR local disk) ----------
+    def save_file_bytes(self, user_id: str, rel_path: str, content: bytes) -> str:
+        mode = self._ensure_mode()
+        clean_rel = rel_path.lstrip("/")
+        if mode == "supabase":
+            object_path = f"{user_id}/{clean_rel}"
+            ctype = (
+                "application/pdf"
+                if clean_rel.endswith(".pdf")
+                else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            )
+            r = self._http.post(
+                f"{settings.SUPABASE_URL}/storage/v1/object/resumes/{object_path}",
+                headers={
+                    "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+                    "Content-Type": ctype,
+                    "x-upsert": "true",
+                },
+                content=content,
+            )
+            r.raise_for_status()
+            return f"sb://{object_path}"
+
+        user_dir = STORAGE_DIR / user_id
+        target = user_dir / clean_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        return str(target)
+
+    def read_file_bytes(self, path_str: str) -> Optional[bytes]:
+        if not path_str:
+            return None
+        if path_str.startswith("sb://"):
+            if not settings.supabase_configured:
+                return None
+            object_path = path_str[len("sb://"):]
+            r = self._http.get(
+                f"{settings.SUPABASE_URL}/storage/v1/object/resumes/{object_path}",
+                headers={
+                    "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+                },
+            )
+            if r.status_code == 200:
+                return r.content
+            return None
+
+        p = Path(path_str)
+        if p.exists() and p.is_file():
+            return p.read_bytes()
+        return None
+
+    def delete_file_bytes(self, path_str: str) -> bool:
+        if not path_str:
+            return False
+        if path_str.startswith("sb://"):
+            if not settings.supabase_configured:
+                return False
+            object_path = path_str[len("sb://"):]
+            r = self._http.delete(
+                f"{settings.SUPABASE_URL}/storage/v1/object/resumes/{object_path}",
+                headers={
+                    "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+                },
+            )
+            return r.status_code in (200, 204)
+
+        p = Path(path_str)
+        if p.exists() and p.is_file():
+            p.unlink()
+            return True
+        return False
+
+    def verify_file_exists(self, path_str: str) -> bool:
+        if not path_str:
+            return False
+        if path_str.startswith("sb://"):
+            if not settings.supabase_configured:
+                return False
+            object_path = path_str[len("sb://"):]
+            r = self._http.head(
+                f"{settings.SUPABASE_URL}/storage/v1/object/resumes/{object_path}",
+                headers={
+                    "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+                },
+            )
+            if r.status_code == 200:
+                return True
+            # Some Supabase Storage versions only support GET for object existence
+            r2 = self._http.get(
+                f"{settings.SUPABASE_URL}/storage/v1/object/resumes/{object_path}",
+                headers={
+                    "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+                    "Range": "bytes=0-0",
+                },
+            )
+            return r2.status_code in (200, 206)
+
+        p = Path(path_str)
+        return p.exists() and p.is_file() and p.stat().st_size > 0
+
+    # ---------- Independent Conversations (Native Table OR Safe Saved-Searches Backing) ----------
+    def _has_native_conversations(self) -> bool:
+        mode = self._ensure_mode()
+        if mode != "supabase":
+            return True
+        if getattr(self, "_native_conv_cached", None) is not None:
+            return bool(self._native_conv_cached)
+        try:
+            r = self._http.get(
+                f"{settings.SUPABASE_URL}/rest/v1/conversations",
+                headers=self._sb_headers(),
+                params={"select": "id", "limit": "1"},
+            )
+            self._native_conv_cached = r.status_code == 200
+        except Exception:
+            self._native_conv_cached = False
+        return bool(self._native_conv_cached)
+
+    @staticmethod
+    def default_workflow_state() -> Dict[str, Any]:
+        return {
+            "resume_id": "",
+            "preferences": {},
+            "analysis": None,
+            "job_ids": [],
+            "shortlisted_job_ids": [],
+            "company_ids": [],
+            "contact_ids": [],
+            "approved_contact_ids": [],
+            "rejected_contact_ids": [],
+            "customized_resume_ids": [],
+            "outreach_ids": [],
+            "interview_ids": [],
+            "search_sessions": [],
+        }
+
+    def create_conversation(self, user_id: str, title: str = "New Job Search", resume_id: str = "") -> Dict[str, Any]:
+        now = utc_now()
+        cid = str(uuid.uuid4())
+        wf_state = self.default_workflow_state()
+        if resume_id:
+            wf_state["resume_id"] = resume_id
+        conv_obj = {
+            "id": cid,
+            "user_id": user_id,
+            "title": title.strip() or "New Job Search",
+            "resume_id": resume_id or None,
+            "preferences": {},
+            "workflow_state": wf_state,
+            "created_at": now,
+            "updated_at": now,
+        }
+        if self._has_native_conversations():
+            row = dict(conv_obj)
+            if self._ensure_mode() != "supabase" and row["resume_id"] is None:
+                row["resume_id"] = ""
+            saved = self.upsert("conversations", row)
+            return saved
+        self.upsert(
+            "saved_searches",
+            {
+                "id": cid,
+                "user_id": user_id,
+                "query": "__CONV__",
+                "filters": conv_obj,
+                "source_status": {},
+                "results_count": 0,
+                "created_at": now,
+            },
+        )
+        return conv_obj
+
+    def list_conversations(self, user_id: str, q: str = "") -> List[Dict[str, Any]]:
+        if self._has_native_conversations():
+            convs = self.select_all("conversations", user_id=user_id, order_by="updated_at")
+        else:
+            rows = self.select_all("saved_searches", user_id=user_id, filters={"query": "__CONV__"}, order_by="created_at")
+            convs = [dict(r["filters"]) for r in rows if isinstance(r.get("filters"), dict) and r["filters"].get("id")]
+            convs.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
+        if q.strip():
+            ql = q.strip().lower()
+            convs = [c for c in convs if ql in (c.get("title") or "").lower()]
+        return convs
+
+    def get_conversation(self, user_id: str, conv_id: str) -> Optional[Dict[str, Any]]:
+        if not conv_id:
+            return None
+        if self._has_native_conversations():
+            return self.select_one("conversations", id=conv_id, user_id=user_id)
+        row = self.select_one("saved_searches", id=conv_id, user_id=user_id, query="__CONV__")
+        if row and isinstance(row.get("filters"), dict):
+            return dict(row["filters"])
+        for r in self.select_all("saved_searches", user_id=user_id, filters={"query": "__CONV__"}):
+            if isinstance(r.get("filters"), dict) and r["filters"].get("id") == conv_id:
+                f = dict(r["filters"])
+                f["_row_id"] = r["id"]
+                return f
+        return None
+
+    def update_conversation(self, user_id: str, conv_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        existing = self.get_conversation(user_id, conv_id)
+        if not existing:
+            return None
+        row_id = existing.pop("_row_id", None) or conv_id
+        merged = {**existing, **updates, "updated_at": utc_now()}
+        merged.pop("_row_id", None)
+        if "workflow_state" in updates and isinstance(updates["workflow_state"], dict):
+            wf = {**self.default_workflow_state(), **(existing.get("workflow_state") or {}), **updates["workflow_state"]}
+            merged["workflow_state"] = wf
+        if self._has_native_conversations():
+            payload = {
+                "title": merged.get("title", "New Job Search"),
+                "resume_id": merged.get("resume_id") or ("" if self._ensure_mode() != "supabase" else None),
+                "preferences": merged.get("preferences") or {},
+                "workflow_state": merged.get("workflow_state") or self.default_workflow_state(),
+                "updated_at": merged["updated_at"],
+            }
+            return self.update_by_id("conversations", conv_id, user_id, payload) or merged
+        self.update_by_id(
+            "saved_searches",
+            row_id,
+            user_id,
+            {"filters": merged, "results_count": len((merged.get("workflow_state") or {}).get("job_ids") or [])},
+        )
+        return merged
+
+    def append_conv_state_ids(self, user_id: str, conv_id: str, field: str, new_ids: List[str]) -> Optional[Dict[str, Any]]:
+        if not conv_id or not new_ids:
+            return None
+        conv = self.get_conversation(user_id, conv_id)
+        if not conv:
+            return None
+        wf = {**self.default_workflow_state(), **(conv.get("workflow_state") or {})}
+        cur = list(wf.get(field) or [])
+        for nid in new_ids:
+            if nid and nid not in cur:
+                cur.append(nid)
+        wf[field] = cur
+        return self.update_conversation(user_id, conv_id, {"workflow_state": wf})
+
+    def remove_conv_state_ids(self, user_id: str, conv_id: str, field: str, rem_ids: List[str]) -> Optional[Dict[str, Any]]:
+        if not conv_id or not rem_ids:
+            return None
+        conv = self.get_conversation(user_id, conv_id)
+        if not conv:
+            return None
+        wf = {**self.default_workflow_state(), **(conv.get("workflow_state") or {})}
+        rem_set = set(rem_ids)
+        wf[field] = [x for x in (wf.get(field) or []) if x not in rem_set]
+        return self.update_conversation(user_id, conv_id, {"workflow_state": wf})
+
+    def delete_conversation(self, user_id: str, conv_id: str) -> bool:
+        conv = self.get_conversation(user_id, conv_id)
+        if not conv:
+            return False
+        # Delete conversation chat messages safely (metadata.conversation_id == conv_id)
+        msgs = self.select_all("chat_messages", user_id=user_id)
+        for m in msgs:
+            meta = m.get("metadata") or {}
+            if isinstance(meta, dict) and meta.get("conversation_id") == conv_id:
+                self.delete_by_id("chat_messages", m["id"], user_id)
+
+        # Clean up customized resumes / outreach / interview sessions exclusive to this conversation
+        # NEVER delete original resumes shared across conversations
+        all_convs = [c for c in self.list_conversations(user_id) if c.get("id") != conv_id]
+        shared_cust_ids = set()
+        shared_outreach_ids = set()
+        shared_interview_ids = set()
+        for other in all_convs:
+            owf = other.get("workflow_state") or {}
+            shared_cust_ids.update(owf.get("customized_resume_ids") or [])
+            shared_outreach_ids.update(owf.get("outreach_ids") or [])
+            shared_interview_ids.update(owf.get("interview_ids") or [])
+
+        wf = conv.get("workflow_state") or {}
+        for oid in wf.get("outreach_ids") or []:
+            if oid not in shared_outreach_ids:
+                self.delete_by_id("outreach_messages", oid, user_id)
+        for iid in wf.get("interview_ids") or []:
+            if iid not in shared_interview_ids:
+                self.delete_by_id("interview_sessions", iid, user_id)
+        for rid in wf.get("customized_resume_ids") or []:
+            if rid not in shared_cust_ids:
+                r = self.select_one("resumes", id=rid, user_id=user_id)
+                if r and not r.get("is_original"):
+                    for pk in ("customized_docx_path", "customized_pdf_path"):
+                        if r.get(pk):
+                            self.delete_file_bytes(r[pk])
+                    self.delete_by_id("resumes", rid, user_id)
+
+        row_id = conv.get("_row_id") or conv_id
+        if self._has_native_conversations():
+            return self.delete_by_id("conversations", conv_id, user_id)
+        return self.delete_by_id("saved_searches", row_id, user_id)
+
+
+db = DatabaseService()
