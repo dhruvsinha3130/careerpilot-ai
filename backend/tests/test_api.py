@@ -10,6 +10,8 @@ from app.main import app
 from app.database import db, utc_now
 from app.config import settings as app_settings
 
+pytestmark = pytest.mark.live_e2e
+
 client = TestClient(app)
 
 

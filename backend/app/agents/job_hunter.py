@@ -669,7 +669,26 @@ def _get_linkedin_sem() -> asyncio.Semaphore:
     return sem
 
 
+def _normalize_linkedin_query(raw_query: str) -> str:
+    q = (raw_query or "").strip()
+    low = q.lower()
+    if low in ("python", "py"):
+        return "Python Developer"
+    if low in ("ai/ml", "ai ml", "ai", "ml"):
+        return "AI/ML Engineer"
+    if low in ("java",):
+        return "Java Developer"
+    if low in ("full stack", "fullstack", "mern"):
+        return "Full Stack Developer"
+    if low in ("backend",):
+        return "Backend Developer"
+    if low in ("frontend",):
+        return "Frontend Developer"
+    return q or "Software Developer"
+
+
 async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fresher_filter: bool = True) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    query = _normalize_linkedin_query(query)
     f_e = "&f_E=1%2C2" if fresher_filter else ""
     loc_norm = (location or "").strip()
     if "," in loc_norm:
@@ -694,7 +713,7 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fres
     )
     jobs: List[Dict[str, Any]] = []
     try:
-        async with httpx.AsyncClient(timeout=12.0, headers=HEADERS, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=10.0, headers=HEADERS, follow_redirects=True) as client:
             async with _get_linkedin_sem():
                 resp = await client.get(api_url)
                 if resp.status_code == 429:
@@ -718,6 +737,18 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fres
                 }
             soup = BeautifulSoup(resp.text, "lxml")
             cards = soup.select("li")
+            # Many Indian entry/junior listings omit LinkedIn's f_E metadata tag; retry once without f_E if empty
+            if not cards and fresher_filter:
+                unfiltered_url = (
+                    f"https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+                    f"?keywords={quote_plus(query)}&location={quote_plus(loc_norm)}&start=0"
+                )
+                async with _get_linkedin_sem():
+                    r2 = await client.get(unfiltered_url)
+                if r2.status_code == 200:
+                    soup = BeautifulSoup(r2.text, "lxml")
+                    cards = soup.select("li")
+                    search_url = f"https://www.linkedin.com/jobs/search/?keywords={quote_plus(query)}&location={quote_plus(loc_norm)}"
             for card in cards[:limit]:
                 title_el = card.select_one("h3.base-search-card__title") or card.select_one("h3")
                 comp_el = card.select_one("h4.base-search-card__subtitle") or card.select_one("h4")
@@ -745,8 +776,8 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fres
                         "employment_type": "Full-time",
                     })
 
-            # Enrich up to 10 LinkedIn jobs with bounded concurrency so Render/LinkedIn avoid 429 bursts
-            sem = asyncio.Semaphore(3)
+            # Enrich up to 8 LinkedIn jobs with tight timeout so single slow detail requests never starve the search budget
+            sem = asyncio.Semaphore(4)
 
             async def _enrich_li(j: Dict[str, Any]) -> None:
                 try:
@@ -755,7 +786,7 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fres
                         return
                     detail_url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{m.group(1)}"
                     async with sem:
-                        dr = await client.get(detail_url, timeout=7.0)
+                        dr = await client.get(detail_url, timeout=4.5)
                     if dr.status_code != 200:
                         return
                     dsoup = BeautifulSoup(dr.text, "lxml")
@@ -779,7 +810,13 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fres
                     pass
 
             if jobs:
-                await asyncio.gather(*[_enrich_li(j) for j in jobs[:12]], return_exceptions=True)
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*[_enrich_li(j) for j in jobs[:8]], return_exceptions=True),
+                        timeout=5.5,
+                    )
+                except asyncio.TimeoutError:
+                    pass
 
         return jobs, {
             "source": "LinkedIn Jobs",
@@ -799,18 +836,19 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fres
 
 
 async def _fetch_remotive(query: str, limit: int = 12) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    url = f"https://remotive.com/api/remote-jobs?search={quote_plus(query)}"
+    url = "https://remotive.com/api/remote-jobs?limit=60"
     try:
-        async with httpx.AsyncClient(timeout=12.0, headers=HEADERS) as client:
+        async with httpx.AsyncClient(timeout=9.0, headers=HEADERS) as client:
             resp = await client.get(url)
             if resp.status_code != 200:
-                return [], {"source": "Remotive API", "status": "unavailable", "message": f"HTTP {resp.status_code}", "search_url": f"https://remotive.com/remote-jobs?search={quote_plus(query)}", "count": 0}
+                return [], {"source": "Remotive", "status": "unavailable", "message": f"HTTP {resp.status_code}", "search_url": f"https://remotive.com/remote-jobs?search={quote_plus(query)}", "count": 0}
             data = resp.json()
         jobs = []
         for item in data.get("jobs", []):
             title = item.get("title", "")
             desc = clean_html_preserving_sections(item.get("description", ""))[:4500]
-            if not _matches_query_terms(query, title, desc[:500]):
+            tags_str = " ".join(item.get("tags") or [])
+            if not _matches_query_terms(query, title, f"{tags_str} {desc[:500]}"):
                 continue
             jobs.append({
                 "title": item.get("title", ""),
@@ -1142,29 +1180,40 @@ def _matches_query_terms(query: str, title: str, desc_head: str = "") -> bool:
     tokens = _expand_query_tokens(query)
     if not tokens:
         return True
-    hay = f"{title} {desc_head}".lower()
-    # Prevent non-tech corporate/audit/sales titles from matching generic "intern"/"engineer" substrings
     title_low = (title or "").lower()
-    if any(bad in title_low for bad in ("internal audit", "chartered accountant", "tax", "payroll", "account executive", "sales executive", "business development", "telecaller")) and not any(k in query.lower() for k in ("audit", "finance", "sales", "tax")):
+    hay = f"{title_low} {desc_head}".lower()
+    # Prevent non-tech corporate/audit/sales/collections titles from matching generic "intern"/"engineer"/"data" boilerplate
+    if any(bad in title_low for bad in ("internal audit", "chartered accountant", "tax", "payroll", "account executive", "sales executive", "business development", "telecaller", "collections", "resilience manager", "engagement manager", "assistant program manager")) and not any(k in query.lower() for k in ("audit", "finance", "sales", "tax", "collections", "program manager")):
         return False
     specific = [t for t in tokens if t not in ("intern", "junior", "fresher", "entry", "level", "developer", "engineer", "solution")]
     check_terms = specific or tokens
-    return any(re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", hay) for t in check_terms)
+    title_hit = any(re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", title_low) for t in check_terms)
+    if title_hit:
+        return True
+    desc_hit = any(re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", hay) for t in check_terms)
+    if not desc_hit:
+        return False
+    wants_business = any(k in query.lower() for k in ("business", "sales", "operations", "marketing", "product manager", "hr"))
+    if wants_business:
+        return True
+    return bool(re.search(r"\b(engineer|developer|scientist|analyst|architect|sde|swe|mts|programmer|intern|trainee|software|data|ml|ai|python|java|stack|backend|frontend|devops|cloud|technical)\b", title_low))
 
 
 async def _fetch_greenhouse_boards(query: str, location: str, limit: int = 12) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Queries public Greenhouse JSON boards for verified India & Remote-India company career openings."""
     boards = [
-        "groww", "stripe", "databricks", "cloudflare", "rubrik", "gitlab", "datadog",
+        "glance", "groww", "stripe", "databricks", "cloudflare", "rubrik", "gitlab", "datadog",
         "mongodb", "cockroachlabs", "elastic", "coinbase", "scaleai", "anthropic",
         "figma", "vercel", "airtable", "slice", "zenoti", "druva", "postman",
     ]
     loc_low = location.lower().strip()
     wants_ind = not any(k in loc_low for k in ("usa", "united states", "uk", "europe", "canada", "international"))
-    jobs: List[Dict[str, Any]] = []
+    per_company_cap = max(4, (limit + 3) // 4)
+    india_buckets: List[List[Dict[str, Any]]] = []
+    remote_buckets: List[List[Dict[str, Any]]] = []
     try:
         sem = asyncio.Semaphore(10)
-        async with httpx.AsyncClient(timeout=8.0, headers=HEADERS) as client:
+        async with httpx.AsyncClient(timeout=7.5, headers=HEADERS) as client:
             async def _get_gh(b: str):
                 async with sem:
                     return await client.get(f"https://boards-api.greenhouse.io/v1/boards/{b}/jobs?content=true")
@@ -1172,16 +1221,19 @@ async def _fetch_greenhouse_boards(query: str, location: str, limit: int = 12) -
         for b, r in zip(boards, resps):
             if isinstance(r, Exception) or getattr(r, "status_code", 0) != 200:
                 continue
+            comp_india: List[Dict[str, Any]] = []
+            comp_remote: List[Dict[str, Any]] = []
             for item in r.json().get("jobs", []):
                 title = item.get("title", "")
                 loc_name = (item.get("location") or {}).get("name", "")
-                desc = clean_html_preserving_sections(item.get("content", ""))[:4500]
-                if not _matches_query_terms(query, title, desc[:400]):
+                raw_content = item.get("content", "")
+                if not _matches_query_terms(query, title, raw_content[:500]):
                     continue
+                desc = clean_html_preserving_sections(raw_content)[:4000]
                 loc_elig = classify_india_eligibility(loc_name, title, desc, "Greenhouse Career Page")
                 if wants_ind and loc_elig["is_international_only"]:
                     continue
-                jobs.append({
+                row = {
                     "title": title,
                     "company": b.title(),
                     "location": loc_name or "See career page",
@@ -1192,11 +1244,24 @@ async def _fetch_greenhouse_boards(query: str, location: str, limit: int = 12) -
                     "application_url": item.get("absolute_url", ""),
                     "description": desc[:3500],
                     "employment_type": "Full-time",
-                })
-                if len(jobs) >= limit:
+                }
+                if loc_elig["is_india_job"]:
+                    comp_india.append(row)
+                else:
+                    comp_remote.append(row)
+                if len(comp_india) >= per_company_cap and len(comp_remote) >= 2:
                     break
-            if len(jobs) >= limit:
-                break
+            if comp_india:
+                india_buckets.append(comp_india[:per_company_cap])
+            if comp_remote:
+                remote_buckets.append(comp_remote[:3])
+        jobs: List[Dict[str, Any]] = []
+        for buckets in (india_buckets, remote_buckets):
+            max_b = max((len(x) for x in buckets), default=0)
+            for idx in range(max_b):
+                for bk in buckets:
+                    if idx < len(bk) and len(jobs) < limit:
+                        jobs.append(bk[idx])
         return jobs, {
             "source": "Greenhouse Career Pages",
             "status": "connected",
@@ -1210,19 +1275,27 @@ async def _fetch_greenhouse_boards(query: str, location: str, limit: int = 12) -
 
 async def _fetch_ashby_boards(query: str, location: str, limit: int = 12) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Queries public Ashby JSON boards for verified India & Remote-India AI/tech openings."""
-    boards = ["sarvam", "composio", "supabase", "elevenlabs", "anyscale", "perplexity", "replit"]
+    boards = [
+        "sarvam", "composio", "supabase", "elevenlabs", "anyscale",
+        "perplexity", "replit", "langchain", "cohere", "posthog", "resend",
+    ]
     loc_low = location.lower().strip()
     wants_ind = not any(k in loc_low for k in ("usa", "united states", "uk", "europe", "canada", "international"))
-    jobs: List[Dict[str, Any]] = []
+    per_company_cap = max(4, (limit + 3) // 4)
+    india_buckets: List[List[Dict[str, Any]]] = []
+    remote_buckets: List[List[Dict[str, Any]]] = []
     try:
-        async with httpx.AsyncClient(timeout=8.0, headers=HEADERS) as client:
-            resps = await asyncio.gather(
-                *[client.get(f"https://api.ashbyhq.com/posting-api/job-board/{b}") for b in boards],
-                return_exceptions=True,
-            )
+        sem = asyncio.Semaphore(8)
+        async with httpx.AsyncClient(timeout=7.5, headers=HEADERS) as client:
+            async def _get_ab(b: str):
+                async with sem:
+                    return await client.get(f"https://api.ashbyhq.com/posting-api/job-board/{b}")
+            resps = await asyncio.gather(*[_get_ab(b) for b in boards], return_exceptions=True)
         for b, r in zip(boards, resps):
             if isinstance(r, Exception) or getattr(r, "status_code", 0) != 200:
                 continue
+            comp_india: List[Dict[str, Any]] = []
+            comp_remote: List[Dict[str, Any]] = []
             for item in r.json().get("jobs", []):
                 title = item.get("title", "")
                 loc_name = item.get("location") or ""
@@ -1230,13 +1303,14 @@ async def _fetch_ashby_boards(query: str, location: str, limit: int = 12) -> Tup
                     loc_name = (item["address"].get("postalAddress") or {}).get("addressLocality") or ""
                 if item.get("isRemote") and "remote" not in loc_name.lower():
                     loc_name = f"Remote{', ' + loc_name if loc_name else ''}"
-                desc = clean_html_preserving_sections(item.get("descriptionPlain") or item.get("descriptionHtml") or "")[:4500]
-                if not _matches_query_terms(query, title, desc[:400]):
+                raw_desc = item.get("descriptionPlain") or item.get("descriptionHtml") or ""
+                if not _matches_query_terms(query, title, raw_desc[:500]):
                     continue
+                desc = clean_html_preserving_sections(raw_desc)[:4000]
                 loc_elig = classify_india_eligibility(loc_name, title, desc, "Ashby Career Page")
                 if wants_ind and loc_elig["is_international_only"]:
                     continue
-                jobs.append({
+                row = {
                     "title": title,
                     "company": b.title(),
                     "location": loc_name or ("Remote" if item.get("isRemote") else "See career page"),
@@ -1248,11 +1322,24 @@ async def _fetch_ashby_boards(query: str, location: str, limit: int = 12) -> Tup
                     "description": desc[:3500],
                     "employment_type": str(item.get("employmentType") or "Full-time").replace("FullTime", "Full-time"),
                     "work_mode": "Remote" if item.get("isRemote") else _infer_work_mode(desc, loc_name),
-                })
-                if len(jobs) >= limit:
+                }
+                if loc_elig["is_india_job"]:
+                    comp_india.append(row)
+                else:
+                    comp_remote.append(row)
+                if len(comp_india) >= per_company_cap and len(comp_remote) >= 2:
                     break
-            if len(jobs) >= limit:
-                break
+            if comp_india:
+                india_buckets.append(comp_india[:per_company_cap])
+            if comp_remote:
+                remote_buckets.append(comp_remote[:3])
+        jobs: List[Dict[str, Any]] = []
+        for buckets in (india_buckets, remote_buckets):
+            max_b = max((len(x) for x in buckets), default=0)
+            for idx in range(max_b):
+                for bk in buckets:
+                    if idx < len(bk) and len(jobs) < limit:
+                        jobs.append(bk[idx])
         return jobs, {
             "source": "Ashby Career Pages",
             "status": "connected",
@@ -1337,9 +1424,11 @@ async def _fetch_lever_boards(query: str, location: str, limit: int = 12) -> Tup
     boards = ["meesho", "cred", "hevodata", "pocketfm", "fampay", "zeta", "atlassian"]
     loc_low = location.lower().strip()
     wants_ind = not any(k in loc_low for k in ("usa", "united states", "uk", "europe", "canada", "international"))
-    jobs: List[Dict[str, Any]] = []
+    per_company_cap = max(4, (limit + 3) // 4)
+    india_buckets: List[List[Dict[str, Any]]] = []
+    remote_buckets: List[List[Dict[str, Any]]] = []
     try:
-        async with httpx.AsyncClient(timeout=8.0, headers=HEADERS) as client:
+        async with httpx.AsyncClient(timeout=7.5, headers=HEADERS) as client:
             resps = await asyncio.gather(
                 *[client.get(f"https://api.lever.co/v0/postings/{b}?mode=json") for b in boards],
                 return_exceptions=True,
@@ -1348,12 +1437,14 @@ async def _fetch_lever_boards(query: str, location: str, limit: int = 12) -> Tup
             if isinstance(r, Exception) or getattr(r, "status_code", 0) != 200:
                 continue
             data = r.json() if isinstance(r.json(), list) else []
+            comp_india: List[Dict[str, Any]] = []
+            comp_remote: List[Dict[str, Any]] = []
             for item in data:
                 title = item.get("text", "")
                 cats = item.get("categories") or {}
                 loc_name = cats.get("location") or ""
                 desc = (item.get("descriptionPlain") or item.get("description") or "")[:3500]
-                if not _matches_query_terms(query, title, desc[:400]):
+                if not _matches_query_terms(query, title, desc[:500]):
                     continue
                 loc_elig = classify_india_eligibility(loc_name, title, desc, "Lever")
                 if wants_ind and loc_elig["is_international_only"]:
@@ -1362,7 +1453,7 @@ async def _fetch_lever_boards(query: str, location: str, limit: int = 12) -> Tup
                 pdate = ""
                 if isinstance(created_ms, (int, float)):
                     pdate = datetime.fromtimestamp(created_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
-                jobs.append({
+                row = {
                     "title": title,
                     "company": b.title(),
                     "location": loc_name or "See career page",
@@ -1373,11 +1464,24 @@ async def _fetch_lever_boards(query: str, location: str, limit: int = 12) -> Tup
                     "application_url": item.get("hostedUrl", ""),
                     "description": desc,
                     "employment_type": cats.get("commitment") or "Full-time",
-                })
-                if len(jobs) >= limit:
+                }
+                if loc_elig["is_india_job"]:
+                    comp_india.append(row)
+                else:
+                    comp_remote.append(row)
+                if len(comp_india) >= per_company_cap and len(comp_remote) >= 2:
                     break
-            if len(jobs) >= limit:
-                break
+            if comp_india:
+                india_buckets.append(comp_india[:per_company_cap])
+            if comp_remote:
+                remote_buckets.append(comp_remote[:3])
+        jobs: List[Dict[str, Any]] = []
+        for buckets in (india_buckets, remote_buckets):
+            max_b = max((len(x) for x in buckets), default=0)
+            for idx in range(max_b):
+                for bk in buckets:
+                    if idx < len(bk) and len(jobs) < limit:
+                        jobs.append(bk[idx])
         return jobs, {
             "source": "Lever Career Pages",
             "status": "connected",
@@ -1390,11 +1494,12 @@ async def _fetch_lever_boards(query: str, location: str, limit: int = 12) -> Tup
 
 
 async def _fetch_jobicy(query: str, location: str, limit: int = 15) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    url = "https://jobicy.com/api/v2/remote-jobs"
-    q_terms = [t.lower() for t in re.split(r"[\s,/]+", query) if len(t) > 1]
+    url = "https://jobicy.com/api/jobs"
     try:
-        async with httpx.AsyncClient(timeout=12.0, headers=HEADERS) as client:
-            resp = await client.get(url, params={"count": min(50, max(20, limit))})
+        async with httpx.AsyncClient(timeout=9.0, headers=HEADERS) as client:
+            resp = await client.get(url, params={"count": min(50, max(25, limit))})
+            if resp.status_code != 200:
+                resp = await client.get("https://jobicy.com/api/v2/remote-jobs", params={"count": min(50, max(25, limit))})
             if resp.status_code != 200:
                 return [], {"source": "Jobicy", "status": "unavailable", "message": f"HTTP {resp.status_code}", "search_url": "https://jobicy.com", "count": 0}
             data = resp.json()
@@ -1479,6 +1584,26 @@ def _with_honest_status(st: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+async def _run_bounded_source(name: str, coro, timeout_s: float = 12.0) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Executes one source adapter under an isolated timeout so one slow portal never cancels fast sources."""
+    try:
+        return await asyncio.wait_for(coro, timeout=timeout_s)
+    except asyncio.TimeoutError:
+        return [], _with_honest_status({
+            "source": name,
+            "status": "unavailable",
+            "message": f"{name} timed out after {int(timeout_s)}s; continuing with remaining sources.",
+            "count": 0,
+        })
+    except Exception as exc:
+        return [], _with_honest_status({
+            "source": name,
+            "status": "error",
+            "message": str(exc),
+            "count": 0,
+        })
+
+
 async def _gather_primary_india_boards(
     query: str,
     loc: str,
@@ -1488,19 +1613,16 @@ async def _gather_primary_india_boards(
     ats_query: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Primary India-focused sources: LinkedIn Jobs, Internshala, Greenhouse, Lever, Ashby, and company ATS pages."""
-    per_board = max(12, min(30, limit))
+    per_board = max(14, min(32, limit))
     search_loc = loc.strip() or "India"
     q_ats = (ats_query or query).strip()
     tasks = [
-        _fetch_linkedin_guest(query, search_loc, limit=per_board, fresher_filter=fresher_filter),
-        _fetch_internshala_public(query, search_loc, limit=min(18, per_board)),
-        _fetch_greenhouse_boards(q_ats, search_loc, limit=min(30, per_board + 10)),
-        _fetch_lever_boards(q_ats, search_loc, limit=min(25, per_board + 5)),
-        _fetch_ashby_boards(q_ats, search_loc, limit=min(25, per_board + 5)),
+        _run_bounded_source("LinkedIn Jobs", _fetch_linkedin_guest(query, search_loc, limit=per_board, fresher_filter=fresher_filter), timeout_s=13.0),
+        _run_bounded_source("Internshala", _fetch_internshala_public(query, search_loc, limit=min(18, per_board)), timeout_s=9.0),
+        _run_bounded_source("Greenhouse Career Pages", _fetch_greenhouse_boards(q_ats, search_loc, limit=min(32, per_board + 12)), timeout_s=14.0),
+        _run_bounded_source("Lever Career Pages", _fetch_lever_boards(q_ats, search_loc, limit=min(28, per_board + 8)), timeout_s=12.0),
+        _run_bounded_source("Ashby Career Pages", _fetch_ashby_boards(q_ats, search_loc, limit=min(28, per_board + 8)), timeout_s=12.0),
     ]
-    if include_internships and "intern" not in query.lower() and fresher_filter:
-        # Lightweight ATS check only when specifically targeting internships; avoid immediate 2nd LinkedIn burst
-        pass
     results = await asyncio.gather(*tasks, return_exceptions=True)
     per_source_lists: List[List[Dict[str, Any]]] = []
     statuses: List[Dict[str, Any]] = []
@@ -1521,13 +1643,14 @@ async def _gather_primary_india_boards(
 
 
 async def _gather_remote_india_fallback(query: str, loc: str, limit: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Optional secondary remote fallback boards (used only when primary India results are low or remote-open-to-India requested)."""
-    per_board = max(10, min(18, limit))
+    """Secondary public remote boards (used when primary India results are low or remote-open-to-India requested)."""
+    per_board = max(12, min(20, limit))
     results = await asyncio.gather(
-        _fetch_remotive(query, limit=per_board),
-        _fetch_arbeitnow(query, loc or "India", limit=per_board),
-        _fetch_jobicy(query, loc or "India", limit=min(15, per_board)),
-        _fetch_remoteok(query, limit=min(15, per_board)),
+        _run_bounded_source("Remotive", _fetch_remotive(query, limit=per_board), timeout_s=10.0),
+        _run_bounded_source("Arbeitnow", _fetch_arbeitnow(query, loc or "India", limit=per_board), timeout_s=10.0),
+        _run_bounded_source("Himalayas", _fetch_himalayas(query, loc or "India", limit=per_board), timeout_s=10.0),
+        _run_bounded_source("Jobicy", _fetch_jobicy(query, loc or "India", limit=min(15, per_board)), timeout_s=10.0),
+        _run_bounded_source("RemoteOK", _fetch_remoteok(query, limit=min(15, per_board)), timeout_s=10.0),
     )
     all_items: List[Dict[str, Any]] = []
     statuses: List[Dict[str, Any]] = []
@@ -1535,7 +1658,7 @@ async def _gather_remote_india_fallback(query: str, loc: str, limit: int) -> Tup
         for it in j_list:
             it["is_fallback_board"] = True
         all_items.extend(j_list)
-        statuses.append(_with_honest_status({**st, "message": f"[Fallback Remote] {st.get('message', '')}"}))
+        statuses.append(_with_honest_status({**st, "message": f"[Remote Board] {st.get('message', '')}"}))
     return all_items, statuses
 
 
@@ -1582,6 +1705,7 @@ async def run_job_hunter(
     eff_location = location.strip() or ", ".join(pref_locs_raw) or profile.get("location") or "India"
     eff_exp = experience_level.strip() or prefs.get("experience_level") or "entry"
     pref_industries = [str(i).strip() for i in (industries if industries is not None else (prefs.get("preferred_industries") or [])) if str(i).strip()]
+    custom_keywords = str(prefs.get("additional_requirements") or "").strip()
     raw_wm_list = work_modes if work_modes is not None else (prefs.get("work_modes") or [])
     pref_work_modes = [str(m).strip().lower() for m in raw_wm_list if str(m).strip() and str(m).strip().lower() != "any"]
     raw_et_list = employment_types if employment_types is not None else (prefs.get("employment_types") or [])
@@ -1593,10 +1717,22 @@ async def run_job_hunter(
 
     loc_low = eff_location.lower()
     loc_tokens = [x.strip().lower() for x in re.split(r"[,;]+", eff_location) if x.strip()]
-    selected_cities = [
+    raw_cities = [
         tok for tok in loc_tokens
         if tok not in ("india", "pan india", "remote india", "remote – india", "remote - india", "remote", "hybrid", "on-site", "onsite")
     ]
+    # Expand city synonyms so "Bangalore" matches "Bengaluru" and "Gurgaon" matches "Gurugram"
+    selected_cities: List[str] = []
+    for c in raw_cities:
+        selected_cities.append(c)
+        if c == "bangalore" and "bengaluru" not in selected_cities:
+            selected_cities.append("bengaluru")
+        elif c == "bengaluru" and "bangalore" not in selected_cities:
+            selected_cities.append("bangalore")
+        elif c == "gurgaon" and "gurugram" not in selected_cities:
+            selected_cities.append("gurugram")
+        elif c == "gurugram" and "gurgaon" not in selected_cities:
+            selected_cities.append("gurgaon")
     explicit_intl = any(k in loc_low for k in ("usa", "united states", "us only", "uk", "united kingdom", "europe", "germany", "canada", "australia", "international", "global only"))
     wants_india = (not explicit_intl) and (
         "india" in loc_low
@@ -1620,7 +1756,7 @@ async def run_job_hunter(
         or (wants_remote_included and not has_non_remote_locs and not eff_work_modes)
     )
     eff_exp_low = eff_exp.lower()
-    wants_mid_2_3 = any(k in eff_exp_low for k in ("2–3", "2-3", "3–5", "3-5", "senior", "5+", "4+", "3+", "lead", "experienced"))
+    wants_mid_2_3 = any(k in eff_exp_low for k in ("2–3", "2-3", "3–5", "3-5", "mid", "senior", "5+", "4+", "3+", "lead", "experienced"))
     wants_1_2 = (not wants_mid_2_3) and any(k in eff_exp_low for k in ("1–2", "1-2"))
     wants_fresher = (not wants_mid_2_3) and (not wants_1_2) and (
         any(k in eff_exp_low for k in ("fresher", "entry", "0", "1", "graduate", "trainee", "intern", "junior"))
@@ -1629,7 +1765,10 @@ async def run_job_hunter(
 
     # Search primary role on LinkedIn/Internshala and multi-role ATS batch cleanly
     query = eff_role.strip()
-    ats_query = ", ".join(roles_pool[:4])
+    ats_terms = list(roles_pool[:5])
+    if custom_keywords:
+        ats_terms.extend([kw.strip() for kw in re.split(r"[,;]+", custom_keywords) if len(kw.strip()) >= 2][:4])
+    ats_query = ", ".join(ats_terms)
     search_city = "India"
     for p1 in (
         "Bengaluru", "Bangalore", "Noida", "Gurugram", "Gurgaon", "Delhi NCR", "Delhi",
@@ -1653,24 +1792,20 @@ async def run_job_hunter(
         _check_respectful_platform("Cutshort", f"https://cutshort.io/jobs/{naukri_slug}-jobs"),
     ]
 
-    search_deadline = time.monotonic() + 26.0
+    search_deadline = time.monotonic() + 34.0
 
     async def _step1_boards() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        try:
-            step1_loc = "India" if (search_city == "India" or wants_remote_included) else search_city
-            return await asyncio.wait_for(
-                _gather_primary_india_boards(
-                    query,
-                    step1_loc if wants_india else eff_location,
-                    target_limit + 15,
-                    include_internships=wants_fresher,
-                    fresher_filter=wants_fresher,
-                    ats_query=ats_query,
-                ),
-                timeout=18.0,
-            )
-        except asyncio.TimeoutError:
-            return [], [{"source": "Primary India Boards", "status": "unavailable", "message": "Timed out fetching primary boards within budget.", "count": 0}]
+        # When user selects multiple Indian cities, search India broadly in Step 1 so all selected cities are covered
+        use_all_india = (len(raw_cities) > 1) or (search_city == "India") or wants_remote_included
+        step1_loc = "India" if use_all_india else search_city
+        return await _gather_primary_india_boards(
+            query,
+            step1_loc if wants_india else eff_location,
+            target_limit + 15,
+            include_internships=wants_fresher,
+            fresher_filter=wants_fresher,
+            ats_query=ats_query,
+        )
 
     # Step 1: Primary Indian + India-active ATS sources across user roles
     (raw_jobs, source_statuses), check_statuses = await asyncio.gather(
@@ -1842,8 +1977,15 @@ async def run_job_hunter(
         city_rank = 0 if city_match else 1
         ind_hits = _match_industries(f"{it.get('company', '')} {it.get('title', '')} {it.get('description', '')}", pref_industries)
         ind_rank = 0 if (ind_hits or not pref_industries) else 1
+        kw_rank = 0
+        if custom_keywords:
+            kw_terms = [k.strip().lower() for k in re.split(r"[,;]+", custom_keywords) if len(k.strip()) >= 2]
+            hay_kw = f"{it.get('title', '')} {it.get('description', '')[:800]}".lower()
+            kw_rank = 0 if any(k in hay_kw for k in kw_terms) else 1
+        w_mode_it = (it.get("work_mode") or _infer_work_mode(it.get("description", ""), it.get("location", ""))).lower().replace("-", "").replace(" ", "")
+        wm_rank = 0 if (not pref_work_modes or w_mode_it in {m.replace("-", "").replace(" ", "") for m in pref_work_modes}) else 1
         _, hrs = classify_freshness(it.get("posted_date", ""))
-        return (ind_rank, city_rank, prio_rank, sim_rank, 0 if hrs is not None else 1, hrs if hrs is not None else 999999.0)
+        return (kw_rank, ind_rank, wm_rank, city_rank, prio_rank, sim_rank, 0 if hrs is not None else 1, hrs if hrs is not None else 999999.0)
 
     raw_jobs.sort(key=_sort_priority_key)
 
@@ -1882,16 +2024,10 @@ async def run_job_hunter(
 
         w_mode = item.get("work_mode") or _infer_work_mode(desc, loc_val)
         w_mode_norm = w_mode.lower().replace("-", "").replace(" ", "")
-        allowed_modes = {m.replace("-", "").replace(" ", "") for m in pref_work_modes}
         if wants_remote_explicit and w_mode_norm != "remote" and "remote" not in loc_val.lower():
             rej_loc_by_source[src_name] = rej_loc_by_source.get(src_name, 0) + 1
             excluded_jobs.append({"title": title, "company": company, "source": src_name, "reason": f"Work mode mismatch (requested Remote, job is {w_mode})."})
             continue
-        if allowed_modes and "any" not in allowed_modes and w_mode_norm != "unspecified":
-            if w_mode_norm not in allowed_modes and not ("remote" in allowed_modes and "remote" in loc_val.lower()):
-                rej_loc_by_source[src_name] = rej_loc_by_source.get(src_name, 0) + 1
-                excluded_jobs.append({"title": title, "company": company, "source": src_name, "reason": f"Work mode mismatch (requested {', '.join(pref_work_modes)}, job is {w_mode})."})
-                continue
         if eff_emp_types == ["internship"] and "intern" not in f"{title} {item.get('employment_type', '')} {desc[:400]}".lower():
             rej_role_by_source[src_name] = rej_role_by_source.get(src_name, 0) + 1
             excluded_jobs.append({"title": title, "company": company, "source": src_name, "reason": "Employment type mismatch (requested Internship)."})

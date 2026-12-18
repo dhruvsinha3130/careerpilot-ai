@@ -415,7 +415,16 @@ def deterministic_match(
         loc_match_label = f"Outside India ({job.get('location') or 'International'})"
     else:
         loc_score = round(w["location"] * 0.6) if india_elig["is_india_job"] else round(w["location"] * 0.35)
-        if any(pl in job_loc for pl in pref_locs) or (india_elig["is_india_job"] and india_elig.get("india_priority_rank", 3) <= 1):
+        expanded_pref_locs = list(pref_locs)
+        if "bangalore" in pref_locs and "bengaluru" not in expanded_pref_locs:
+            expanded_pref_locs.append("bengaluru")
+        if "bengaluru" in pref_locs and "bangalore" not in expanded_pref_locs:
+            expanded_pref_locs.append("bangalore")
+        if "gurgaon" in pref_locs and "gurugram" not in expanded_pref_locs:
+            expanded_pref_locs.append("gurugram")
+        if "gurugram" in pref_locs and "gurgaon" not in expanded_pref_locs:
+            expanded_pref_locs.append("gurgaon")
+        if any(pl in job_loc for pl in expanded_pref_locs) or (india_elig["is_india_job"] and india_elig.get("india_priority_rank", 3) <= 1):
             loc_score += round(w["location"] * 0.25)
         elif india_elig["is_remote_open_to_india"]:
             loc_score += round(w["location"] * 0.2)
@@ -426,7 +435,16 @@ def deterministic_match(
 
     fresh_bucket, age_hours = classify_freshness(job.get("posted_date", ""))
 
+    pref_industries = [str(i).strip() for i in (prefs.get("preferred_industries") or []) if str(i).strip()]
+    matched_industries = _match_industries(f"{job.get('company', '')} {title_raw} {desc_raw[:1200]}", pref_industries)
+    custom_kws = [k.strip().lower() for k in re.split(r"[,;]+", str(prefs.get("additional_requirements") or "")) if len(k.strip()) >= 2]
+    matched_custom_kws = [kw for kw in custom_kws if kw in job_text]
+
     raw_total = round(((skills_score + proj_score + role_score + elig_score + edu_score + loc_score) / total_w) * 100)
+    if matched_industries:
+        raw_total += min(6, len(matched_industries) * 3)
+    if matched_custom_kws:
+        raw_total += min(6, len(matched_custom_kws) * 3)
 
     # Enforce strict Stage A caps — failed eligibility/role/country/core-skills can NEVER show 86%
     if loc_mismatch_fail:
@@ -449,10 +467,10 @@ def deterministic_match(
     if not loc_mismatch_fail:
         why_matches.append(f"Location eligible ({loc_match_label})")
 
-    pref_industries = [str(i).strip() for i in (prefs.get("preferred_industries") or []) if str(i).strip()]
-    matched_industries = _match_industries(f"{job.get('company', '')} {title_raw} {desc_raw[:1200]}", pref_industries)
     if matched_industries:
         why_matches.append(f"Preferred industry ({', '.join(matched_industries[:2])})")
+    if matched_custom_kws:
+        why_matches.append(f"Custom keywords matched ({', '.join(matched_custom_kws[:3])})")
 
     missing_requirements: List[str] = []
     if loc_mismatch_fail:

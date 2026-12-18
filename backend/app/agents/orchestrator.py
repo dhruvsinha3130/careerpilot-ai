@@ -131,10 +131,15 @@ def _heuristic_parse_command(command: str) -> Dict[str, Any]:
         else:
             role = re.sub(r"@?careerpilot", "", command, flags=re.I)
             role = re.sub(r"\bin\s+[a-zA-Z\s,–-]+?(?=\s+(?:with|for|based|prioritiz|match)|\.|,|$)", " ", role, flags=re.I)
-            role = re.sub(r"\b(find|me|the|latest|more|similar|relevant|friendly|fresher-friendly|requiring|search|for|get|\d+|0[-–]1\s*years?|1[-–]2\s*years?|2[-–]3\s*years?|years?|fresher[s]?|entry[- ]?level|jobs?|job\s+opportunities|opportunities|openings?)\b", " ", role, flags=re.I)
+            role = re.sub(r"\b(find|me|the|latest|more|similar|relevant|friendly|fresher-friendly|requiring|search|for|get|remote|hybrid|onsite|on-site|full[- ]?time|internship|\d+|0[-–]1\s*years?|1[-–]2\s*years?|2[-–]3\s*years?|years?|fresher[s]?|entry[- ]?level|jobs?|job\s+opportunities|opportunities|openings?)\b", " ", role, flags=re.I)
             role = re.sub(r"\s+", " ", role).strip(" .,")
             if len(role.split()) > 5:
                 role = " ".join(role.split()[:4])
+            # Normalize crisp shorthand like "Python" or "AI/ML" to strong query forms while keeping manual intent
+            if role.lower() == "python":
+                role = "Python Developer"
+            elif role.lower() in ("ai/ml", "ai ml"):
+                role = "AI/ML Engineer"
 
         # Clean location extraction that stops cleanly before "based on" / "with" / "for" / "Filter by"
         clean_loc = ""
@@ -505,7 +510,8 @@ async def handle_careerpilot_command(
 
     try:
         if intent == "find_jobs":
-            aid1 = _log_activity(user_id, "Job Hunter", command, "running", 35, "Searching accessible job sources...")
+            _finish_activity(master_aid, user_id, "completed", "Initialized CareerPilot AI Team & saved preferences.")
+            aid1 = _log_activity(user_id, "Job Hunter", command, "running", 25, "Job Hunter discovering opportunities across available sources...")
             excl_comps = [j.get("company", "") for j in all_jobs] if params.get("exclude_shown_companies") else []
             search_res = await run_job_hunter(
                 user_id=user_id,
@@ -521,16 +527,21 @@ async def handle_careerpilot_command(
                 exclude_companies=excl_comps,
                 posted_within_days=params.get("posted_within_days"),
             )
-            _finish_activity(aid1, user_id, "completed", f"Found {search_res['total_found']} unique real jobs across accessible sources.")
+            _finish_activity(
+                aid1,
+                user_id,
+                "completed",
+                f"Found {search_res['total_found']} unique real jobs ({search_res.get('duplicates_flagged', 0)} duplicates removed, {search_res.get('excluded_count', 0)} ineligible filtered).",
+            )
 
-            aid2 = _log_activity(user_id, "Job Matcher", "Score discovered jobs", "running", 65, "Analyzing resume vs job requirements...")
+            aid2 = _log_activity(user_id, "Job Matcher", "Score & rank discovered jobs", "running", 65, "Matching and ranking jobs against uploaded resume...")
             new_ids = [j["id"] for j in search_res["jobs"]]
             scored: List[Dict[str, Any]] = []
             resume_notice = ""
             if new_ids:
                 try:
                     scored = await score_jobs_for_user(user_id, new_ids, conversation_id=conv_id or None)
-                    _finish_activity(aid2, user_id, "completed", f"Scored {len(scored)} unique jobs.")
+                    _finish_activity(aid2, user_id, "completed", f"Scored and ranked {len(scored)} unique jobs.")
                 except ValueError as resume_err:
                     # Keep genuinely discovered jobs visible even if no resume is uploaded yet; mark unscored honestly
                     resume_notice = str(resume_err)
@@ -540,6 +551,7 @@ async def handle_careerpilot_command(
                 _finish_activity(aid2, user_id, "completed", "0 matching jobs returned by Job Hunter.")
 
             # Automated connected HR Radar discovery bounded tightly within request budget
+            aid_shortlist = _log_activity(user_id, "CareerPilot", "Preparing shortlist & HR signals", "running", 88, "Preparing shortlisted candidates & scanning HR Radar...")
             hr_found = 0
             try:
                 hr_rad = await asyncio.wait_for(
@@ -557,6 +569,7 @@ async def handle_careerpilot_command(
                 hr_found = hr_rad.get("relevant_count", 0)
             except Exception:
                 pass
+            _finish_activity(aid_shortlist, user_id, "completed", f"Shortlist ready ({len(scored)} jobs, {hr_found} HR signal(s)).")
             try:
                 from .job_monitor import ensure_default_monitor_for_conversation
                 ensure_default_monitor_for_conversation(user_id, conv_id or None)
@@ -565,7 +578,11 @@ async def handle_careerpilot_command(
 
             strong = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and j.get("match_score", 0) >= 80)
             good = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and 65 <= j.get("match_score", 0) < 80)
-            conn_lines = [f"- **{s['source']}**: {s['status']} ({s.get('discovered', s.get('count', 0))} scanned, {s.get('unique_retained', 0)} retained)" for s in search_res["source_statuses"]]
+            conn_lines = [
+                f"- **{s['source']}**: {s['status']} ({s.get('discovered', s.get('count', 0))} scanned, {s.get('unique_retained', 0)} retained)"
+                + (f" — [Open Search]({s['search_url']})" if s.get("search_url") and not str(s.get("status", "")).startswith("Successfully") else "")
+                for s in search_res["source_statuses"]
+            ]
             loc_str = f" in **{search_res['location']}**" if search_res["location"] else ""
             exp_note = f"\n\n> {search_res['expansion_note']}" if search_res.get("expansion_note") else ""
             excl_note = f" · {search_res.get('excluded_count', 0)} ineligible (e.g., 3–5+ yr mandatory or outside India) excluded" if search_res.get("excluded_count") else ""

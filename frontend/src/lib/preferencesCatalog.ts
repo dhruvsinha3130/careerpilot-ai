@@ -118,10 +118,10 @@ export const WORK_MODE_OPTIONS: { id: string; label: string }[] = [
 ];
 
 export const QUICK_PROMPT_SUGGESTIONS: string[] = [
-  "@CareerPilot Find 20 Python jobs",
-  "@CareerPilot Find 30 AI/ML jobs",
-  "@CareerPilot Find remote jobs",
-  "@CareerPilot Find fresher jobs in India",
+  "Find 20 Python jobs",
+  "Find 20 AI/ML jobs",
+  "Find remote jobs",
+  "Find fresher jobs in India",
 ];
 
 export const DEFAULT_FALLBACK_PROMPT =
@@ -164,6 +164,10 @@ export function formatSavedPreferencesBadges(prefs?: any): { label: string; valu
   if (prefs.experience_level) badges.push({ label: "Experience", value: String(prefs.experience_level) });
   if (wms.length) badges.push({ label: "Work Mode", value: wms.join(", ") });
   if (empTypes.length) badges.push({ label: "Type", value: empTypes.join(", ") });
+  if (prefs.additional_requirements && String(prefs.additional_requirements).trim()) {
+    const kw = String(prefs.additional_requirements).trim();
+    badges.push({ label: "Keywords", value: kw.length > 28 ? `${kw.slice(0, 28)}…` : kw });
+  }
   return badges;
 }
 
