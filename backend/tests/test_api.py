@@ -564,10 +564,20 @@ def test_cron_endpoint_security_and_primary_frontend_url():
     # Comma-separated FRONTEND_URL must allow multiple CORS origins while OAuth redirects use primary origin only
     prev_f = app_settings.FRONTEND_URL
     prev_cron = app_settings.CRON_SECRET
+    prev_env = app_settings.APP_ENV
+    prev_jwt = app_settings.JWT_SECRET
     try:
         app_settings.FRONTEND_URL = "https://careerpilot.vercel.app,http://localhost:3000"
         assert app_settings.primary_frontend_url == "https://careerpilot.vercel.app"
         assert "http://localhost:3000" in app_settings.cors_origins
+
+        # Production fail-closed checks: no silent dev JWT default or localhost CORS
+        app_settings.APP_ENV = "production"
+        app_settings.JWT_SECRET = "careerpilot-dev-secret-change-in-production"
+        with pytest.raises(RuntimeError):
+            app_settings.assert_production_ready()
+        app_settings.FRONTEND_URL = ""
+        assert app_settings.cors_origins == []
 
         # Cron endpoint fails closed when secret unset or mismatched
         app_settings.CRON_SECRET = "test-cron-secret-123"
@@ -578,6 +588,8 @@ def test_cron_endpoint_security_and_primary_frontend_url():
         assert r_ok.status_code == 200
         assert r_ok.json()["status"] == "ok"
     finally:
+        app_settings.APP_ENV = prev_env
+        app_settings.JWT_SECRET = prev_jwt
         app_settings.FRONTEND_URL = prev_f
         app_settings.CRON_SECRET = prev_cron
 

@@ -22,7 +22,7 @@ def _create_local_token(user_id: str, email: str, full_name: str = "") -> str:
         "exp": int((now + timedelta(days=7)).timestamp()),
         "provider": "local",
     }
-    return jwt.encode(payload, settings.JWT_SECRET, algorithm="HS256")
+    return jwt.encode(payload, settings.get_jwt_secret(), algorithm="HS256")
 
 
 async def register_user(email: str, password: str, full_name: str = "") -> Dict[str, Any]:
@@ -126,7 +126,7 @@ async def login_user(email: str, password: str) -> Dict[str, Any]:
 async def verify_token(token: str) -> Dict[str, Any]:
     # 1. Try local JWT first
     try:
-        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=["HS256"])
+        payload = jwt.decode(token, settings.get_jwt_secret(), algorithms=["HS256"])
         if payload.get("provider") == "local" and payload.get("sub"):
             return {
                 "id": payload["sub"],

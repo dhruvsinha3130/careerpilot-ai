@@ -32,8 +32,10 @@ def get_gmail_auth_url(user_id: str) -> str:
     creds = _get_google_creds(user_id)
     if not creds["client_id"] or not creds["client_secret"]:
         raise ValueError("Google OAuth Client ID and Client Secret must be configured in Settings first.")
+    if not creds["redirect_uri"]:
+        raise ValueError("GOOGLE_REDIRECT_URI environment variable is not configured on the backend.")
 
-    state = jwt.encode({"sub": user_id}, settings.JWT_SECRET, algorithm="HS256")
+    state = jwt.encode({"sub": user_id}, settings.get_jwt_secret(), algorithm="HS256")
     params = {
         "client_id": creds["client_id"],
         "redirect_uri": creds["redirect_uri"],
@@ -47,7 +49,7 @@ def get_gmail_auth_url(user_id: str) -> str:
 
 
 async def handle_gmail_callback(code: str, state: str) -> Dict[str, Any]:
-    payload = jwt.decode(state, settings.JWT_SECRET, algorithms=["HS256"])
+    payload = jwt.decode(state, settings.get_jwt_secret(), algorithms=["HS256"])
     user_id = payload["sub"]
     creds = _get_google_creds(user_id)
 

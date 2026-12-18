@@ -1,7 +1,4 @@
-export const DEFAULT_API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
-
-export const API_BASE = DEFAULT_API_BASE;
+const ENV_API_URL = (process.env.NEXT_PUBLIC_API_URL || "").trim().replace(/\/$/, "");
 
 function isLocalHostname(): boolean {
   if (typeof window === "undefined") return false;
@@ -9,12 +6,30 @@ function isLocalHostname(): boolean {
   return h === "localhost" || h === "127.0.0.1" || h === "[::1]";
 }
 
+export const DEFAULT_API_BASE = ENV_API_URL || "http://localhost:8000";
+
+export const API_BASE = DEFAULT_API_BASE;
+
 export function getActiveApiBase(): string {
-  if (typeof window !== "undefined" && isLocalHostname()) {
-    const cached = sessionStorage.getItem("cp_api_base");
-    if (cached) return cached;
+  if (typeof window !== "undefined") {
+    if (isLocalHostname()) {
+      const cached = sessionStorage.getItem("cp_api_base");
+      if (cached) return cached;
+      return DEFAULT_API_BASE;
+    }
+    return ENV_API_URL;
   }
   return DEFAULT_API_BASE;
+}
+
+function requireActiveApiBase(): string {
+  const base = getActiveApiBase();
+  if (!base) {
+    throw new Error(
+      "Missing production configuration: NEXT_PUBLIC_API_URL is not configured in Vercel environment variables."
+    );
+  }
+  return base;
 }
 
 async function resolveWorkingLocalBase(): Promise<string | null> {
@@ -48,6 +63,13 @@ async function resolveWorkingLocalBase(): Promise<string | null> {
 
 export async function checkBackendHealth(): Promise<{ ok: boolean; base: string; detail?: any }> {
   const base = (await resolveWorkingLocalBase()) || getActiveApiBase();
+  if (!base) {
+    return {
+      ok: false,
+      base: "",
+      detail: { detail: "NEXT_PUBLIC_API_URL is not configured in production." },
+    };
+  }
   try {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 5000);
@@ -108,7 +130,7 @@ export async function apiFetch<T = any>(
     headers["Authorization"] = `Bearer ${token}`;
   }
 
-  let base = getActiveApiBase();
+  let base = requireActiveApiBase();
   let res: Response;
   try {
     res = await fetch(`${base}${path}`, { ...options, headers });
@@ -122,7 +144,9 @@ export async function apiFetch<T = any>(
       res = await fetch(`${base}${path}`, { ...options, headers });
     } else {
       throw new Error(
-        `Cannot connect to CareerPilot backend at ${base}. Please start the FastAPI server (port 8000 or 8001).`
+        isLocalHostname()
+          ? `Cannot connect to CareerPilot backend at ${base}. Please start the FastAPI server (port 8000 or 8001).`
+          : `Cannot connect to CareerPilot backend at ${base}. Verify your Render backend service and CORS (FRONTEND_URL).`
       );
     }
   }
@@ -159,10 +183,11 @@ export function uploadResumeWithProgress(
   return new Promise((resolve, reject) => {
     const token = getToken();
     const xhr = new XMLHttpRequest();
+    const base = requireActiveApiBase();
     const convParam = conversationId ? `&conversation_id=${encodeURIComponent(conversationId)}` : "";
     xhr.open(
       "POST",
-      `${getActiveApiBase()}/api/resumes/upload?replace=${replaceExisting ? "true" : "false"}${convParam}`
+      `${base}/api/resumes/upload?replace=${replaceExisting ? "true" : "false"}${convParam}`
     );
     if (token) {
       xhr.setRequestHeader("Authorization", `Bearer ${token}`);
@@ -212,7 +237,8 @@ export function uploadResumeWithProgress(
 
 export async function downloadProtectedFile(path: string, filename: string) {
   const token = getToken();
-  const res = await fetch(`${getActiveApiBase()}${path}`, {
+  const base = requireActiveApiBase();
+  const res = await fetch(`${base}${path}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (!res.ok) {

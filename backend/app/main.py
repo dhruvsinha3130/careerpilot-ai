@@ -133,6 +133,7 @@ from .agents.job_monitor import (
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    settings.assert_production_ready()
     stop_event = asyncio.Event()
     task = asyncio.create_task(monitor_scheduler_loop(stop_event))
     try:
@@ -217,6 +218,9 @@ async def health_check() -> Dict[str, Any]:
         "database_connected": db_connected,
         "database_status_label": db_status_label,
         "supabase_configured": settings.supabase_configured,
+        "jwt_configured": settings.jwt_configured,
+        "cron_secret_configured": bool(settings.CRON_SECRET),
+        "frontend_url_configured": bool(settings.cors_origins),
         "timestamp": utc_now(),
     }
 
@@ -1472,6 +1476,8 @@ async def gmail_auth_url(user: Dict[str, Any] = Depends(get_current_user)) -> Di
 @app.get("/api/gmail/callback")
 async def gmail_callback(code: str, state: str):
     front = settings.primary_frontend_url
+    if not front:
+        raise HTTPException(status_code=500, detail="FRONTEND_URL is not configured in production environment variables.")
     try:
         await handle_gmail_callback(code, state)
         return RedirectResponse(url=f"{front}/settings?gmail=connected")
@@ -2159,6 +2165,8 @@ async def linkedin_auth_url(user: Dict[str, Any] = Depends(get_current_user)) ->
 @app.get("/api/linkedin/callback")
 async def linkedin_callback(code: str, state: str):
     front = settings.primary_frontend_url
+    if not front:
+        raise HTTPException(status_code=500, detail="FRONTEND_URL is not configured in production environment variables.")
     try:
         res = await handle_linkedin_callback(code, state)
         name = quote(str(res.get("profile", {}).get("name", "") or ""), safe="")

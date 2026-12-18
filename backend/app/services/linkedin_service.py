@@ -101,7 +101,9 @@ def get_linkedin_auth_url(user_id: str) -> str:
     creds = _get_linkedin_creds(user_id)
     if not creds["client_id"] or not creds["client_secret"]:
         raise ValueError("LinkedIn OAuth Client ID and Client Secret are not configured yet.")
-    state = jwt.encode({"sub": user_id, "provider": "linkedin"}, settings.JWT_SECRET, algorithm="HS256")
+    if not creds["redirect_uri"]:
+        raise ValueError("LINKEDIN_REDIRECT_URI environment variable is not configured on the backend.")
+    state = jwt.encode({"sub": user_id, "provider": "linkedin"}, settings.get_jwt_secret(), algorithm="HS256")
     params = {
         "response_type": "code",
         "client_id": creds["client_id"],
@@ -113,7 +115,7 @@ def get_linkedin_auth_url(user_id: str) -> str:
 
 
 async def handle_linkedin_callback(code: str, state: str) -> Dict[str, Any]:
-    payload = jwt.decode(state, settings.JWT_SECRET, algorithms=["HS256"])
+    payload = jwt.decode(state, settings.get_jwt_secret(), algorithms=["HS256"])
     user_id = payload["sub"]
     creds = _get_linkedin_creds(user_id)
     async with httpx.AsyncClient(timeout=15.0) as client:

@@ -4,9 +4,10 @@ from typing import List
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
-# Load root .env and backend/.env if present
-load_dotenv(BASE_DIR / ".env")
-load_dotenv(BASE_DIR / "backend" / ".env")
+# Only read local .env files outside production; production must read strictly from Render/cloud env vars.
+if os.getenv("APP_ENV", "development").strip().lower() != "production":
+    load_dotenv(BASE_DIR / ".env")
+    load_dotenv(BASE_DIR / "backend" / ".env")
 
 DATA_DIR = BASE_DIR / "backend" / "data"
 STORAGE_DIR = DATA_DIR / "storage"
@@ -15,12 +16,24 @@ DB_PATH = DATA_DIR / "careerpilot.db"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
+INSECURE_JWT_PLACEHOLDERS = {
+    "",
+    "careerpilot-dev-secret-change-in-production",
+    "change-this-to-a-long-random-secret-in-production",
+}
+
 
 class Settings:
     APP_ENV: str = os.getenv("APP_ENV", "development").strip().lower()
-    FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:3000").strip()
+    FRONTEND_URL: str = (
+        os.getenv("FRONTEND_URL", "").strip()
+        or ("" if os.getenv("APP_ENV", "development").strip().lower() == "production" else "http://localhost:3000")
+    )
     CORS_ORIGIN_REGEX: str = os.getenv("CORS_ORIGIN_REGEX", "").strip()
-    JWT_SECRET: str = os.getenv("JWT_SECRET", "careerpilot-dev-secret-change-in-production")
+    JWT_SECRET: str = os.getenv(
+        "JWT_SECRET",
+        "" if os.getenv("APP_ENV", "development").strip().lower() == "production" else "careerpilot-dev-secret-change-in-production",
+    ).strip()
     CRON_SECRET: str = os.getenv("CRON_SECRET", "").strip()
 
     SUPABASE_URL: str = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
@@ -32,15 +45,17 @@ class Settings:
 
     GOOGLE_CLIENT_ID: str = os.getenv("GOOGLE_CLIENT_ID", "").strip()
     GOOGLE_CLIENT_SECRET: str = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
-    GOOGLE_REDIRECT_URI: str = os.getenv(
-        "GOOGLE_REDIRECT_URI", "http://localhost:8000/api/gmail/callback"
-    ).strip()
+    GOOGLE_REDIRECT_URI: str = (
+        os.getenv("GOOGLE_REDIRECT_URI", "").strip()
+        or ("" if os.getenv("APP_ENV", "development").strip().lower() == "production" else "http://localhost:8000/api/gmail/callback")
+    )
 
     LINKEDIN_CLIENT_ID: str = os.getenv("LINKEDIN_CLIENT_ID", "").strip()
     LINKEDIN_CLIENT_SECRET: str = os.getenv("LINKEDIN_CLIENT_SECRET", "").strip()
-    LINKEDIN_REDIRECT_URI: str = os.getenv(
-        "LINKEDIN_REDIRECT_URI", "http://localhost:8000/api/linkedin/callback"
-    ).strip()
+    LINKEDIN_REDIRECT_URI: str = (
+        os.getenv("LINKEDIN_REDIRECT_URI", "").strip()
+        or ("" if os.getenv("APP_ENV", "development").strip().lower() == "production" else "http://localhost:8000/api/linkedin/callback")
+    )
 
     @property
     def is_production(self) -> bool:
@@ -49,6 +64,38 @@ class Settings:
     @property
     def supabase_configured(self) -> bool:
         return bool(self.SUPABASE_URL and self.SUPABASE_ANON_KEY and self.SUPABASE_SERVICE_ROLE_KEY)
+
+    @property
+    def jwt_configured(self) -> bool:
+        return self.JWT_SECRET.strip() not in INSECURE_JWT_PLACEHOLDERS and len(self.JWT_SECRET.strip()) >= 16
+
+    def get_jwt_secret(self) -> str:
+        if self.is_production and not self.jwt_configured:
+            raise RuntimeError(
+                "Missing or insecure JWT_SECRET in production. Set JWT_SECRET in Render environment variables."
+            )
+        return self.JWT_SECRET or "careerpilot-dev-secret-change-in-production"
+
+    def missing_production_vars(self) -> List[str]:
+        missing: List[str] = []
+        if not self.SUPABASE_URL:
+            missing.append("SUPABASE_URL")
+        if not self.SUPABASE_ANON_KEY:
+            missing.append("SUPABASE_ANON_KEY")
+        if not self.SUPABASE_SERVICE_ROLE_KEY:
+            missing.append("SUPABASE_SERVICE_ROLE_KEY")
+        if not self.jwt_configured:
+            missing.append("JWT_SECRET")
+        return missing
+
+    def assert_production_ready(self) -> None:
+        if not self.is_production:
+            return
+        missing = self.missing_production_vars()
+        if missing:
+            raise RuntimeError(
+                f"Production deployment misconfigured. Missing or placeholder environment variables: {', '.join(missing)}"
+            )
 
     @property
     def cors_origins(self) -> List[str]:
@@ -61,7 +108,9 @@ class Settings:
 
     @property
     def primary_frontend_url(self) -> str:
-        return self.cors_origins[0] if self.cors_origins else "http://localhost:3000"
+        if self.cors_origins:
+            return self.cors_origins[0]
+        return "" if self.is_production else "http://localhost:3000"
 
 
 settings = Settings()
