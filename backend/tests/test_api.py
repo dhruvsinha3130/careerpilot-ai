@@ -809,6 +809,7 @@ def test_auth_resend_cooldown_refresh_and_verify(monkeypatch):
     from app.services import auth_service
 
     auth_service._EMAIL_SEND_TIMESTAMPS.clear()
+    auth_service._SIGNUP_DEDUP_TIMESTAMPS.clear()
     calls = []
 
     class _FakeResp:
@@ -816,11 +817,12 @@ def test_auth_resend_cooldown_refresh_and_verify(monkeypatch):
             self.status_code = status_code
             self._body = body
             self.content = b"1"
+            self.headers = {}
 
         def json(self):
             return self._body
 
-    # 1. Mock GoTrue responses to verify redirect_to, rate-limit mapping, 429 cooldown, and 503 vs 401 behavior without burning real email quota
+    # 1. Mock GoTrue responses to verify redirect_to, error classification, dedup/cooldown, and 503 vs 401 behavior
     class _FakeAsyncClient:
         def __init__(self, *args, **kwargs):
             pass
@@ -837,6 +839,8 @@ def test_auth_resend_cooldown_refresh_and_verify(monkeypatch):
                 em = kwargs["json"]["email"]
                 if "ratelimit" in em:
                     return _FakeResp(429, {"error_code": "over_email_send_rate_limit", "msg": "email rate limit exceeded"})
+                if "smtperr" in em:
+                    return _FakeResp(500, {"msg": "Error sending confirmation email"})
                 return _FakeResp(
                     200,
                     {
@@ -877,30 +881,47 @@ def test_auth_resend_cooldown_refresh_and_verify(monkeypatch):
         app_settings.SUPABASE_SERVICE_ROLE_KEY = "mock-srv-key"
         app_settings.FRONTEND_URL = "https://careerpilot-ai-mu-pied.vercel.app"
 
-        # Signup passes redirect_to=/auth/callback and starts server dedup/cooldown
+        # Fresh signup sends cleanly once with clean message & no unnecessary initial countdown
         r_reg = client.post("/api/auth/register", json={"email": "newuser@example.com", "password": "Password123!", "full_name": "New User"})
         assert r_reg.status_code == 200, r_reg.text
         assert r_reg.json()["requires_email_confirmation"] is True
-        assert r_reg.json()["cooldown_seconds"] == 60
+        assert r_reg.json()["cooldown_seconds"] == 0
+        assert r_reg.json()["message"] == "Verification email sent. Please check your inbox."
         assert calls[0][1]["params"]["redirect_to"] == "https://careerpilot-ai-mu-pied.vercel.app/auth/callback"
 
-        # Immediate repeat resend is blocked cleanly by 60s server cooldown (429) without hitting GoTrue again
+        # Rapid duplicate signup click for same email is deduped server-side without calling GoTrue twice
         calls_before = len(calls)
-        r_cd = client.post("/api/auth/resend", json={"email": "newuser@example.com"})
-        assert r_cd.status_code == 429
-        assert r_cd.json()["code"] == "cooldown_active"
-        assert r_cd.json()["retry_after_seconds"] > 0
+        r_dup = client.post("/api/auth/register", json={"email": "newuser@example.com", "password": "Password123!", "full_name": "New User"})
+        assert r_dup.status_code == 429
+        assert r_dup.json()["code"] == "cooldown_active"
         assert len(calls) == calls_before
 
-        # Rate limit response from Supabase is cleanly mapped & enforces cooldown
+        # First manual resend succeeds cleanly and activates 60s safety cooldown; second immediate resend hits cooldown
+        r_res1 = client.post("/api/auth/resend", json={"email": "newuser@example.com"})
+        assert r_res1.status_code == 200
+        assert r_res1.json()["cooldown_seconds"] == 60
+        calls_before2 = len(calls)
+        r_res2 = client.post("/api/auth/resend", json={"email": "newuser@example.com"})
+        assert r_res2.status_code == 429
+        assert r_res2.json()["code"] == "cooldown_active"
+        assert r_res2.json()["retry_after_seconds"] > 0
+        assert len(calls) == calls_before2
+
+        # Project email rate limit returns 429 email_rate_limit_exceeded with retry_after_seconds == 0 (no fake 60s timer)
         r_rl = client.post("/api/auth/register", json={"email": "ratelimit@example.com", "password": "Password123!"})
         assert r_rl.status_code == 429
         assert r_rl.json()["code"] == "email_rate_limit_exceeded"
-        assert r_rl.json()["retry_after_seconds"] == 60
+        assert r_rl.json()["retry_after_seconds"] == 0
 
-        # Wait seconds extraction on resend rate limit
+        # SMTP configuration / mail delivery failure maps to 503 email_delivery_failed (NOT rate limit)
+        r_smtp = client.post("/api/auth/register", json={"email": "smtperr@example.com", "password": "Password123!"})
+        assert r_smtp.status_code == 503
+        assert r_smtp.json()["code"] == "email_delivery_failed"
+
+        # Per-user burst cooldown ("only request this after 45 seconds") extracts exact retry wait
         r_rl2 = client.post("/api/auth/resend", json={"email": "ratelimit2@example.com"})
         assert r_rl2.status_code == 429
+        assert r_rl2.json()["code"] == "resend_cooldown"
         assert r_rl2.json()["retry_after_seconds"] == 45
 
         # Unconfirmed login returns 403 email_not_confirmed
@@ -924,6 +945,7 @@ def test_auth_resend_cooldown_refresh_and_verify(monkeypatch):
         app_settings.SUPABASE_SERVICE_ROLE_KEY = prev_srv
         app_settings.FRONTEND_URL = prev_front
         auth_service._EMAIL_SEND_TIMESTAMPS.clear()
+        auth_service._SIGNUP_DEDUP_TIMESTAMPS.clear()
 
     monkeypatch.undo()
 

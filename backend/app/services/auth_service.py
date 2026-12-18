@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 import time
 import uuid
@@ -12,10 +13,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from ..config import settings
 from ..database import db, hash_password, utc_now, verify_password
 
+logger = logging.getLogger("careerpilot.auth")
 security = HTTPBearer(auto_error=False)
 
 _RESEND_COOLDOWN_SECONDS = 60
-_SIGNUP_DEDUP_SECONDS = 20
+_SIGNUP_DEDUP_SECONDS = 10
+_SIGNUP_DEDUP_TIMESTAMPS: Dict[str, float] = {}
 _EMAIL_SEND_TIMESTAMPS: Dict[str, float] = {}
 _EMAIL_INFLIGHT_LOCKS: Dict[str, asyncio.Lock] = {}
 
@@ -52,14 +55,14 @@ def _extract_wait_seconds(text: str, default: int = _RESEND_COOLDOWN_SECONDS) ->
     m = re.search(r"(?:after|in|wait)\s+(\d+)\s*seconds?", text or "", re.I)
     if m:
         try:
-            return max(15, min(900, int(m.group(1))))
+            return max(10, min(900, int(m.group(1))))
         except ValueError:
             pass
     return default
 
 
-def _remaining_cooldown(email: str, window_seconds: int) -> int:
-    last_ts = _EMAIL_SEND_TIMESTAMPS.get(email)
+def _remaining_window(store: Dict[str, float], email: str, window_seconds: int) -> int:
+    last_ts = store.get(email)
     if not last_ts:
         return 0
     elapsed = time.monotonic() - last_ts
@@ -68,9 +71,9 @@ def _remaining_cooldown(email: str, window_seconds: int) -> int:
     return max(1, int(window_seconds - elapsed + 0.999))
 
 
-def _record_email_send(email: str) -> None:
+def _record_window(store: Dict[str, float], email: str) -> None:
     if email:
-        _EMAIL_SEND_TIMESTAMPS[email] = time.monotonic()
+        store[email] = time.monotonic()
 
 
 def _map_supabase_auth_error(
@@ -78,6 +81,7 @@ def _map_supabase_auth_error(
     data: Dict[str, Any],
     email: str = "",
     default_msg: str = "Authentication failed.",
+    header_code: str = "",
 ) -> AuthFlowError:
     raw_msg = str(
         data.get("msg")
@@ -86,53 +90,78 @@ def _map_supabase_auth_error(
         or data.get("message")
         or default_msg
     ).strip()
-    raw_code = str(data.get("error_code") or data.get("code") or "").strip().lower()
+    raw_code = str(data.get("error_code") or header_code or data.get("code") or "").strip().lower()
     low = f"{raw_code} {raw_msg}".lower()
 
-    if (
-        resp_status == 429
-        or "over_email_send_rate_limit" in low
-        or "email rate limit" in low
-        or "rate limit" in low
-        or "only request this after" in low
-    ):
+    # 1. Per-user burst / cooldown ("only request this after N seconds" or over_request_rate_limit)
+    if "only request this after" in low or "over_request_rate_limit" in low:
         wait_sec = _extract_wait_seconds(raw_msg, _RESEND_COOLDOWN_SECONDS)
-        _record_email_send(email)
+        if email:
+            _record_window(_EMAIL_SEND_TIMESTAMPS, email)
+        logger.warning("Supabase Auth per-user cooldown triggered (code=%s, wait=%ss)", raw_code, wait_sec)
         return AuthFlowError(
             status_code=429,
-            detail=(
-                f"Email sending limit reached. Please wait {wait_sec} seconds before requesting another email. "
-                "If this persists, confirm Resend Custom SMTP is active in Supabase Auth settings."
-            ),
-            code="email_rate_limit_exceeded",
+            detail=f"A verification email was requested just now. Please wait {wait_sec} seconds before requesting another.",
+            code="resend_cooldown",
             retry_after_seconds=wait_sec,
+        )
+
+    # 2. Project-wide email sending limit (default Supabase mailer 2/hr or Auth Rate Limit reached)
+    if resp_status == 429 or "over_email_send_rate_limit" in low or "email rate limit" in low or "rate limit" in low:
+        logger.warning(
+            "Supabase Auth email rate limit hit (status=%s, error_code=%s, msg=%s). Check Custom SMTP & Auth Rate Limits in Supabase Dashboard.",
+            resp_status,
+            raw_code,
+            raw_msg,
+        )
+        return AuthFlowError(
+            status_code=429,
+            detail="Verification emails are temporarily unavailable because the email sending quota was reached. Please try again later.",
+            code="email_rate_limit_exceeded",
+            retry_after_seconds=0,
+        )
+
+    # 3. SMTP server / sender rejection / upstream mail delivery error (do NOT mask as rate limit!)
+    if (
+        resp_status >= 500
+        or "error sending" in low
+        or "smtp" in low
+        or "sender" in low
+        or "mail" in low and ("fail" in low or "error" in low or "reject" in low or "unable" in low)
+    ):
+        logger.warning("Supabase Auth SMTP/email delivery error (status=%s, code=%s, msg=%s)", resp_status, raw_code, raw_msg)
+        return AuthFlowError(
+            status_code=503,
+            detail="We couldn't send your verification email right now due to an email delivery configuration issue. Please try again shortly.",
+            code="email_delivery_failed",
+            retry_after_seconds=0,
         )
 
     if "email not confirmed" in low or "email_not_confirmed" in low:
         return AuthFlowError(
             status_code=403,
-            detail="Your email address has not been confirmed yet. Check your inbox (and spam folder) or resend the verification email below.",
+            detail="Please confirm your email address before signing in. You can resend the verification email below.",
             code="email_not_confirmed",
         )
 
     if "already registered" in low or "already been registered" in low or "user_already_exists" in low:
         return AuthFlowError(
             status_code=409,
-            detail="An account with this email already exists. Please sign in or resend verification if needed.",
+            detail="An account with this email already exists. Please sign in instead.",
             code="email_already_registered",
         )
 
     if "otp_expired" in low or "expired" in low or "token has expired" in low:
         return AuthFlowError(
             status_code=400,
-            detail="This verification link has expired or already been used. Enter your email below to request a fresh link.",
+            detail="This verification link has expired or was already used. Enter your email below to request a new link.",
             code="verification_link_invalid",
         )
 
     if "invalid" in low and ("otp" in low or "token" in low or "code" in low):
         return AuthFlowError(
             status_code=400,
-            detail="This verification link is invalid or already consumed. Please sign in or request a new verification link.",
+            detail="This verification link is invalid or already used. Please sign in or request a new link below.",
             code="verification_link_invalid",
         )
 
@@ -184,13 +213,13 @@ async def register_user(email: str, password: str, full_name: str = "") -> Dict[
     if settings.supabase_configured:
         lock = _get_email_lock(email)
         async with lock:
-            rem = _remaining_cooldown(email, _SIGNUP_DEDUP_SECONDS)
-            if rem > 0:
+            dup_rem = _remaining_window(_SIGNUP_DEDUP_TIMESTAMPS, email, _SIGNUP_DEDUP_SECONDS)
+            if dup_rem > 0:
                 raise AuthFlowError(
                     status_code=429,
-                    detail=f"A signup confirmation request for this email is already in progress. Please wait {rem}s or check your inbox.",
+                    detail=f"Your signup request is already being processed. Please wait {dup_rem} seconds.",
                     code="cooldown_active",
-                    retry_after_seconds=rem,
+                    retry_after_seconds=dup_rem,
                 )
 
             redirect_url = _email_redirect_url()
@@ -206,12 +235,13 @@ async def register_user(email: str, password: str, full_name: str = "") -> Dict[
             except (httpx.TimeoutException, httpx.ConnectError):
                 raise HTTPException(
                     status_code=503,
-                    detail="Authentication service timed out while contacting Supabase. Please wait a moment and check your inbox before retrying.",
+                    detail="Unable to reach authentication service right now. Please try again in a moment.",
                 )
 
             data = resp.json() if resp.content else {}
             if resp.status_code >= 400:
-                raise _map_supabase_auth_error(resp.status_code, data, email=email, default_msg="Signup failed.")
+                hdr_code = resp.headers.get("x-sb-error-code", "") if hasattr(resp, "headers") else ""
+                raise _map_supabase_auth_error(resp.status_code, data, email=email, default_msg="Signup failed.", header_code=hdr_code)
 
             user_obj = data.get("user") or data
             user_id = user_obj.get("id")
@@ -223,7 +253,7 @@ async def register_user(email: str, password: str, full_name: str = "") -> Dict[
             obfuscated_existing = isinstance(identities, list) and len(identities) == 0 and access_token is None
 
             if obfuscated_existing:
-                _record_email_send(email)
+                _record_window(_SIGNUP_DEDUP_TIMESTAMPS, email)
                 return {
                     "user": {"id": user_id, "email": email, "full_name": full_name},
                     "access_token": None,
@@ -231,16 +261,15 @@ async def register_user(email: str, password: str, full_name: str = "") -> Dict[
                     "requires_email_confirmation": True,
                     "email_sent": False,
                     "possible_existing_account": True,
-                    "cooldown_seconds": _RESEND_COOLDOWN_SECONDS,
+                    "cooldown_seconds": 0,
                     "redirect_to": redirect_url,
-                    "message": "An account with this email may already be registered. Please try signing in, or use Resend verification if you have not confirmed yet.",
+                    "message": "An account with this email may already exist. Please sign in or request a confirmation link if needed.",
                     "auth_mode": "supabase",
                 }
 
             if user_id:
                 _ensure_user_records(user_id, email, full_name)
-            if access_token is None:
-                _record_email_send(email)
+            _record_window(_SIGNUP_DEDUP_TIMESTAMPS, email)
 
             return {
                 "user": {"id": user_id, "email": email, "full_name": full_name},
@@ -250,10 +279,10 @@ async def register_user(email: str, password: str, full_name: str = "") -> Dict[
                 "expires_at": expires_at,
                 "requires_email_confirmation": access_token is None,
                 "email_sent": access_token is None,
-                "cooldown_seconds": _RESEND_COOLDOWN_SECONDS if access_token is None else 0,
+                "cooldown_seconds": 0,
                 "redirect_to": redirect_url,
                 "message": (
-                    f"Account created! We sent a verification link to {email}. Click it to activate your account, then sign in."
+                    "Verification email sent. Please check your inbox."
                     if access_token is None
                     else "Account created and verified."
                 ),
@@ -309,7 +338,7 @@ async def resend_verification_email(email: str) -> Dict[str, Any]:
 
     lock = _get_email_lock(email)
     async with lock:
-        rem = _remaining_cooldown(email, _RESEND_COOLDOWN_SECONDS)
+        rem = _remaining_window(_EMAIL_SEND_TIMESTAMPS, email, _RESEND_COOLDOWN_SECONDS)
         if rem > 0:
             raise AuthFlowError(
                 status_code=429,
@@ -331,20 +360,21 @@ async def resend_verification_email(email: str) -> Dict[str, Any]:
         except (httpx.TimeoutException, httpx.ConnectError):
             raise HTTPException(
                 status_code=503,
-                detail="Authentication service timed out while resending verification email. Please wait a moment and retry.",
+                detail="Authentication service timed out while resending verification email. Please try again shortly.",
             )
 
         data = resp.json() if resp.content else {}
         if resp.status_code >= 400:
-            raise _map_supabase_auth_error(resp.status_code, data, email=email, default_msg="Could not resend verification email.")
+            hdr_code = resp.headers.get("x-sb-error-code", "") if hasattr(resp, "headers") else ""
+            raise _map_supabase_auth_error(resp.status_code, data, email=email, default_msg="Could not resend verification email.", header_code=hdr_code)
 
-        _record_email_send(email)
+        _record_window(_EMAIL_SEND_TIMESTAMPS, email)
         return {
             "sent": True,
             "email": email,
             "cooldown_seconds": _RESEND_COOLDOWN_SECONDS,
             "redirect_to": redirect_url,
-            "message": f"Verification email sent to {email}. Check your inbox and spam folder.",
+            "message": f"Verification email sent to {email}. Please check your inbox.",
         }
 
 
@@ -363,7 +393,8 @@ async def login_user(email: str, password: str) -> Dict[str, Any]:
 
         data = resp.json() if resp.content else {}
         if resp.status_code >= 400:
-            raise _map_supabase_auth_error(resp.status_code, data, email=email, default_msg="Invalid email or password.")
+            hdr_code = resp.headers.get("x-sb-error-code", "") if hasattr(resp, "headers") else ""
+            raise _map_supabase_auth_error(resp.status_code, data, email=email, default_msg="Invalid email or password.", header_code=hdr_code)
 
         user_obj = data.get("user") or data
         user_id = user_obj.get("id")
@@ -487,7 +518,8 @@ async def verify_email_callback(
 
         data = resp.json() if resp.content else {}
         if resp.status_code >= 400:
-            raise _map_supabase_auth_error(resp.status_code, data, default_msg="Invalid or expired verification link.")
+            hdr_code = resp.headers.get("x-sb-error-code", "") if hasattr(resp, "headers") else ""
+            raise _map_supabase_auth_error(resp.status_code, data, default_msg="Invalid or expired verification link.", header_code=hdr_code)
 
         user_obj = data.get("user") or {}
         uid = user_obj.get("id", "")
@@ -520,7 +552,8 @@ async def verify_email_callback(
 
         if resp.status_code >= 400:
             data = resp.json() if resp.content else {}
-            raise _map_supabase_auth_error(resp.status_code, data, default_msg="Verification session expired or invalid.")
+            hdr_code = resp.headers.get("x-sb-error-code", "") if hasattr(resp, "headers") else ""
+            raise _map_supabase_auth_error(resp.status_code, data, default_msg="Verification session expired or invalid.", header_code=hdr_code)
 
         u = resp.json()
         uid = u.get("id", "")
@@ -540,13 +573,13 @@ async def verify_email_callback(
     if code:
         raise AuthFlowError(
             status_code=400,
-            detail="Please open the verification link directly or sign in with your email and password if already verified.",
+            detail="Please open the verification link in the same browser where you registered, or sign in if your email is already confirmed.",
             code="pkce_verifier_missing",
         )
 
     raise AuthFlowError(
         status_code=400,
-        detail="Missing verification token parameters. Please click the complete link from your email or request a new link below.",
+        detail="Missing verification link parameters. Please click the complete link from your email or request a new link below.",
         code="verification_link_invalid",
     )
 

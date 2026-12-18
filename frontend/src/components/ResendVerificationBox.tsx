@@ -27,6 +27,12 @@ export function setStoredCooldown(email: string, seconds: number): void {
   localStorage.setItem(key, String(Date.now() + seconds * 1000));
 }
 
+export function clearStoredCooldown(email: string): void {
+  if (typeof window === "undefined" || !email.trim()) return;
+  const key = `${COOLDOWN_PREFIX}${email.trim().toLowerCase()}`;
+  localStorage.removeItem(key);
+}
+
 interface ResendVerificationBoxProps {
   initialEmail?: string;
   initialCooldownSeconds?: number;
@@ -39,13 +45,13 @@ export default function ResendVerificationBox({
   initialEmail = "",
   initialCooldownSeconds = 0,
   allowEmailEdit = false,
-  headline = "Check your inbox to verify your email",
-  description = "Click the confirmation link we emailed you before signing in. Check Spam or Promotions if you do not see it within a minute.",
+  headline = "Verification email sent. Please check your inbox.",
+  description = "Click the confirmation link in your email before signing in. If it doesn't arrive within a minute, check Spam or request a new link below.",
 }: ResendVerificationBoxProps) {
   const [email, setEmail] = useState(initialEmail);
   const [cooldown, setCooldown] = useState<number>(() => {
     const stored = initialEmail ? getStoredCooldownRemaining(initialEmail) : 0;
-    return Math.max(stored, initialCooldownSeconds);
+    return initialCooldownSeconds > 0 ? Math.max(stored, initialCooldownSeconds) : stored;
   });
   const [sending, setSending] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
@@ -56,14 +62,7 @@ export default function ResendVerificationBox({
     if (initialEmail) {
       setEmail(initialEmail);
       const stored = getStoredCooldownRemaining(initialEmail);
-      if (stored > 0) setCooldown((prev) => Math.max(prev, stored));
-    }
-  }, [initialEmail]);
-
-  useEffect(() => {
-    if (initialEmail && initialCooldownSeconds > 0) {
-      setStoredCooldown(initialEmail, initialCooldownSeconds);
-      setCooldown((prev) => Math.max(prev, initialCooldownSeconds));
+      setCooldown(initialCooldownSeconds > 0 ? Math.max(stored, initialCooldownSeconds) : stored);
     }
   }, [initialEmail, initialCooldownSeconds]);
 
@@ -100,19 +99,19 @@ export default function ResendVerificationBox({
         timeoutMs: 30000,
         body: JSON.stringify({ email: cleanEmail }),
       });
-      const waitSec = Number(res.cooldown_seconds || 60);
+      const waitSec = Number(res.cooldown_seconds || 0);
       if (waitSec > 0) {
         setStoredCooldown(cleanEmail, waitSec);
         setCooldown(waitSec);
       }
       setStatusMsg(res.message || `Verification email sent to ${cleanEmail}.`);
     } catch (err: any) {
-      const retryAfter = err instanceof ApiError && err.retryAfterSeconds ? err.retryAfterSeconds : err?.status === 429 ? 60 : 0;
+      const retryAfter = err instanceof ApiError && err.retryAfterSeconds ? err.retryAfterSeconds : 0;
       if (retryAfter > 0) {
         setStoredCooldown(cleanEmail, retryAfter);
         setCooldown(retryAfter);
       }
-      setErrMsg(err?.message || "Could not resend verification email. Please wait a moment and try again.");
+      setErrMsg(err?.message || "Could not resend verification email right now. Please try again later.");
     } finally {
       inFlightRef.current = false;
       setSending(false);
@@ -136,8 +135,7 @@ export default function ResendVerificationBox({
           disabled={sending}
           onChange={(e) => {
             setEmail(e.target.value);
-            const rem = getStoredCooldownRemaining(e.target.value);
-            setCooldown(rem);
+            setCooldown(getStoredCooldownRemaining(e.target.value));
           }}
           placeholder="Your registered email address"
           className="w-full px-3 py-2 rounded-lg bg-[#101010] border border-[#292929] text-xs text-[#F5F5F5] placeholder:text-[#71717A] focus:border-[#E8D27D] focus:outline-none"

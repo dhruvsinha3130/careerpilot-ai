@@ -7,6 +7,7 @@ import { ApiError, apiFetch, setAuthSession } from "@/lib/api";
 import { initializeBackendConnection } from "@/lib/backendConnection";
 import CareerPilotEmblem from "@/components/CareerPilotEmblem";
 import ResendVerificationBox, {
+  clearStoredCooldown,
   getStoredCooldownRemaining,
   setStoredCooldown,
 } from "@/components/ResendVerificationBox";
@@ -44,16 +45,6 @@ export default function LoginPage() {
     if (submittingRef.current) return;
 
     const cleanEmail = email.trim().toLowerCase();
-    if (mode === "register") {
-      const rem = getStoredCooldownRemaining(cleanEmail);
-      if (rem > 0) {
-        setPendingVerifyEmail(cleanEmail);
-        setPendingCooldown(rem);
-        setError(`A verification email was recently sent to ${cleanEmail}. Please wait ${rem}s or use the verification box below.`);
-        return;
-      }
-    }
-
     submittingRef.current = true;
     setError("");
     setNotice("");
@@ -72,11 +63,10 @@ export default function LoginPage() {
       });
 
       if (res.requires_email_confirmation) {
-        const cd = Number(res.cooldown_seconds || 60);
-        if (cd > 0) setStoredCooldown(cleanEmail, cd);
+        clearStoredCooldown(cleanEmail);
+        setPendingCooldown(0);
         setPendingVerifyEmail(cleanEmail);
-        setPendingCooldown(cd);
-        setNotice(res.message || "Account created. Please confirm your email before signing in.");
+        setNotice(res.message || "Verification email sent. Please check your inbox.");
         setMode("login");
         return;
       }
@@ -87,7 +77,6 @@ export default function LoginPage() {
           expires_in: res.expires_in,
           expires_at: res.expires_at,
         });
-        // Automatically verify backend connection and initialize services right after login
         initializeBackendConnection({ force: true }).catch(() => {});
         router.push("/");
       }
@@ -99,15 +88,19 @@ export default function LoginPage() {
           setError(err.message);
           return;
         }
-        if (
-          err.code === "email_rate_limit_exceeded" ||
-          err.code === "cooldown_active" ||
-          err.status === 429
-        ) {
+        if (err.code === "resend_cooldown" || err.code === "cooldown_active") {
           const waitSec = err.retryAfterSeconds || 60;
           setStoredCooldown(cleanEmail, waitSec);
-          setPendingVerifyEmail(cleanEmail);
-          setPendingCooldown(waitSec);
+          if (pendingVerifyEmail === cleanEmail) {
+            setPendingCooldown(waitSec);
+          }
+          setError(err.message);
+          return;
+        }
+        if (err.code === "email_rate_limit_exceeded" || err.code === "email_delivery_failed") {
+          // Do not mark email as pending verification or start a misleading resend countdown when delivery failed
+          setPendingVerifyEmail("");
+          setPendingCooldown(0);
           setError(err.message);
           return;
         }
@@ -163,8 +156,8 @@ export default function LoginPage() {
             <ResendVerificationBox
               initialEmail={pendingVerifyEmail}
               initialCooldownSeconds={pendingCooldown}
-              headline={`Verification pending for ${pendingVerifyEmail}`}
-              description="Open the confirmation link sent to your inbox (check Spam/Promotions too). Once verified, sign in with your password below."
+              headline="Verification email sent. Please check your inbox."
+              description={`Open the confirmation link sent to ${pendingVerifyEmail}, then sign in below.`}
             />
           )}
 
