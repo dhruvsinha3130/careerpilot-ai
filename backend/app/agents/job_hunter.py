@@ -961,7 +961,7 @@ async def _check_respectful_platform(name: str, search_url: str, probe_url: Opti
     """
     target = probe_url or search_url
     try:
-        async with httpx.AsyncClient(timeout=8.0, headers=HEADERS, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=4.5, headers=HEADERS, follow_redirects=True) as client:
             resp = await client.get(target)
             low = resp.text.lower()
             if resp.status_code in (401, 403, 429) or any(k in low for k in ["captcha", "cloudflare", "verify you are human", "datadome", "access denied"]):
@@ -1428,10 +1428,20 @@ async def run_job_hunter(
         _check_respectful_platform("Cutshort", f"https://cutshort.io/jobs/{naukri_slug}-jobs"),
     ]
 
-    search_deadline = time.monotonic() + 36.0
+    search_deadline = time.monotonic() + 26.0
+
+    async def _step1_boards() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        try:
+            return await asyncio.wait_for(
+                _gather_primary_india_boards(query, search_city if wants_india else eff_location, target_limit + 15, include_internships=wants_fresher, fresher_filter=wants_fresher),
+                timeout=18.0,
+            )
+        except asyncio.TimeoutError:
+            return [], [{"source": "Primary India Boards", "status": "unavailable", "message": "Timed out fetching primary boards within budget.", "count": 0}]
+
     # Step 1: Exact role + India/Priority City + fresher level on Primary Indian sources (LinkedIn, Internshala, Indian Company Pages)
     (raw_jobs, source_statuses), check_statuses = await asyncio.gather(
-        _gather_primary_india_boards(query, search_city if wants_india else eff_location, target_limit + 15, include_internships=wants_fresher, fresher_filter=wants_fresher),
+        _step1_boards(),
         asyncio.gather(*platform_checks),
     )
     for item in raw_jobs:
@@ -1520,6 +1530,7 @@ async def run_job_hunter(
     # Build strict conversation-level deduplication sets so prior results NEVER repeat in this chat
     all_user_jobs = db.select_all("jobs", user_id=user_id)
     user_jobs_by_id = {j["id"]: j for j in all_user_jobs}
+    existing_by_ext = {j["external_id"]: j for j in all_user_jobs if j.get("external_id")}
     conv_job_ids = set(((conv or {}).get("workflow_state") or {}).get("job_ids") or [])
     already_shown_jobs = [user_jobs_by_id[jid] for jid in conv_job_ids if jid in user_jobs_by_id] if conversation_id else all_user_jobs
 
@@ -1677,7 +1688,7 @@ async def run_job_hunter(
         if not structured_jd["full_jd_available"] and "Full job description unavailable" not in formatted_desc:
             formatted_desc = f"{structured_jd['jd_notice']}\n\n{formatted_desc}".strip()
 
-        existing_rec = db.select_one("jobs", user_id=user_id, external_id=ext_id)
+        existing_rec = existing_by_ext.get(ext_id)
         is_reposted = bool(existing_rec and existing_rec.get("posted_date") and item.get("posted_date") and existing_rec.get("posted_date") != item.get("posted_date"))
 
         # Check matching HR post for this company
@@ -1745,36 +1756,90 @@ async def run_job_hunter(
             "discovered_at": (existing_rec or {}).get("discovered_at") or now_iso,
             "updated_at": now_iso,
         }
-        persisted = db.upsert("jobs", record, conflict_cols=["user_id", "external_id"])
-        rec_info = item.get("discovered_recruiter") or {}
-        if rec_info.get("name"):
-            ck = (company.lower(), rec_info["name"].lower(), (rec_info.get("linkedin_url") or "").lower())
-            if ck not in existing_contact_keys:
-                existing_contact_keys.add(ck)
-                c_saved = db.upsert(
-                    "referral_contacts",
-                    {
-                        "user_id": user_id,
-                        "job_id": persisted["id"],
-                        "name": rec_info["name"],
-                        "designation": rec_info.get("designation") or "Job Poster / Recruiter",
-                        "company": company,
-                        "department": "Talent Acquisition / Hiring",
-                        "linkedin_url": rec_info.get("linkedin_url") or "",
-                        "email": "",
-                        "email_verification_status": "Unavailable",
-                        "relevance_reason": f"Public job poster / recruiter displayed on {src_name} job page. | Confidence: High | Evidence: {app_url}",
-                        "source_url": rec_info.get("linkedin_url") or app_url,
-                        "approval_status": "pending",
-                        "created_at": now_iso,
-                    },
-                )
-                saved_recruiter_ids.append(c_saved["id"])
+        item_prep = {
+            "record": record,
+            "rec_info": item.get("discovered_recruiter") or {},
+            "company": company,
+            "app_url": app_url,
+            "src_name": src_name,
+            "fresh_bucket": fresh_bucket,
+            "age_hours": age_hours,
+            "elig": elig,
+        }
+        saved_jobs.append(item_prep)
 
-        persisted["freshness_bucket"] = fresh_bucket
-        persisted["posted_age_hours"] = age_hours
-        persisted["eligibility"] = elig
-        saved_jobs.append(persisted)
+    if db.active_mode == "supabase" and saved_jobs:
+        sem_up = asyncio.Semaphore(6)
+
+        async def _persist_job_item(prep: Dict[str, Any]) -> Dict[str, Any]:
+            async with sem_up:
+                persisted = await asyncio.to_thread(db.upsert, "jobs", prep["record"], ["user_id", "external_id"])
+            rec_info = prep["rec_info"]
+            if rec_info.get("name"):
+                ck = (prep["company"].lower(), rec_info["name"].lower(), (rec_info.get("linkedin_url") or "").lower())
+                if ck not in existing_contact_keys:
+                    existing_contact_keys.add(ck)
+                    async with sem_up:
+                        c_saved = await asyncio.to_thread(
+                            db.upsert,
+                            "referral_contacts",
+                            {
+                                "user_id": user_id,
+                                "job_id": persisted["id"],
+                                "name": rec_info["name"],
+                                "designation": rec_info.get("designation") or "Job Poster / Recruiter",
+                                "company": prep["company"],
+                                "department": "Talent Acquisition / Hiring",
+                                "linkedin_url": rec_info.get("linkedin_url") or "",
+                                "email": "",
+                                "email_verification_status": "Unavailable",
+                                "relevance_reason": f"Public job poster / recruiter displayed on {prep['src_name']} job page. | Confidence: High | Evidence: {prep['app_url']}",
+                                "source_url": rec_info.get("linkedin_url") or prep["app_url"],
+                                "approval_status": "pending",
+                                "created_at": now_iso,
+                            },
+                        )
+                    saved_recruiter_ids.append(c_saved["id"])
+            persisted["freshness_bucket"] = prep["fresh_bucket"]
+            persisted["posted_age_hours"] = prep["age_hours"]
+            persisted["eligibility"] = prep["elig"]
+            return persisted
+
+        persisted_results = await asyncio.gather(*[_persist_job_item(p) for p in saved_jobs], return_exceptions=True)
+        saved_jobs = [r for r in persisted_results if isinstance(r, dict)]
+    else:
+        persisted_seq: List[Dict[str, Any]] = []
+        for prep in saved_jobs:
+            persisted = db.upsert("jobs", prep["record"], conflict_cols=["user_id", "external_id"])
+            rec_info = prep["rec_info"]
+            if rec_info.get("name"):
+                ck = (prep["company"].lower(), rec_info["name"].lower(), (rec_info.get("linkedin_url") or "").lower())
+                if ck not in existing_contact_keys:
+                    existing_contact_keys.add(ck)
+                    c_saved = db.upsert(
+                        "referral_contacts",
+                        {
+                            "user_id": user_id,
+                            "job_id": persisted["id"],
+                            "name": rec_info["name"],
+                            "designation": rec_info.get("designation") or "Job Poster / Recruiter",
+                            "company": prep["company"],
+                            "department": "Talent Acquisition / Hiring",
+                            "linkedin_url": rec_info.get("linkedin_url") or "",
+                            "email": "",
+                            "email_verification_status": "Unavailable",
+                            "relevance_reason": f"Public job poster / recruiter displayed on {prep['src_name']} job page. | Confidence: High | Evidence: {prep['app_url']}",
+                            "source_url": rec_info.get("linkedin_url") or prep["app_url"],
+                            "approval_status": "pending",
+                            "created_at": now_iso,
+                        },
+                    )
+                    saved_recruiter_ids.append(c_saved["id"])
+            persisted["freshness_bucket"] = prep["fresh_bucket"]
+            persisted["posted_age_hours"] = prep["age_hours"]
+            persisted["eligibility"] = prep["elig"]
+            persisted_seq.append(persisted)
+        saved_jobs = persisted_seq
 
     if conversation_id and saved_jobs:
         db.append_conv_state_ids(user_id, conversation_id, "job_ids", [j["id"] for j in saved_jobs])

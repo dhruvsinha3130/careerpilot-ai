@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import uuid
@@ -637,11 +638,14 @@ CANDIDATE: {json.dumps(compact_profile)}
 JOBS: {json.dumps(compact_jobs)}
 Return JSON with key "matches": [{{ "id": string, "why_suitable": string, "matching_skills": [string], "missing_skills": [string] }}]."""
         try:
-            res = await llm_service.generate_json(
-                user_id=user_id,
-                prompt=prompt,
-                system_instruction="You are an honest technical recruiter. Be concise and grounded in the candidate's actual resume.",
-                temperature=0.2,
+            res = await asyncio.wait_for(
+                llm_service.generate_json(
+                    user_id=user_id,
+                    prompt=prompt,
+                    system_instruction="You are an honest technical recruiter. Be concise and grounded in the candidate's actual resume.",
+                    temperature=0.2,
+                ),
+                timeout=14.0,
             )
             for item in (res["data"].get("matches") or []):
                 jid = item.get("id")
@@ -660,12 +664,24 @@ Return JSON with key "matches": [{{ "id": string, "why_suitable": string, "match
             pass
 
     updated_jobs: List[Dict[str, Any]] = []
-    for j in target_jobs:
-        sc = scored_map[j["id"]]
-        sc["updated_at"] = utc_now()
-        updated = db.update_by_id("jobs", j["id"], user_id, sc)
-        if updated:
-            updated_jobs.append(updated)
+    if db.active_mode == "supabase" and len(target_jobs) > 1:
+        sem = asyncio.Semaphore(6)
+
+        async def _save_score(job_row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            sc = scored_map[job_row["id"]]
+            sc["updated_at"] = utc_now()
+            async with sem:
+                return await asyncio.to_thread(db.update_by_id, "jobs", job_row["id"], user_id, sc)
+
+        saved_list = await asyncio.gather(*[_save_score(j) for j in target_jobs], return_exceptions=True)
+        updated_jobs = [r for r in saved_list if isinstance(r, dict)]
+    else:
+        for j in target_jobs:
+            sc = scored_map[j["id"]]
+            sc["updated_at"] = utc_now()
+            updated = db.update_by_id("jobs", j["id"], user_id, sc)
+            if updated:
+                updated_jobs.append(updated)
     updated_jobs.sort(key=lambda x: x.get("match_score", 0), reverse=True)
     return updated_jobs
 

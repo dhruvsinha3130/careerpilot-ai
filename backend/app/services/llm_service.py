@@ -1,6 +1,8 @@
+import hashlib
 import json
 import re
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from ..config import settings
@@ -28,6 +30,7 @@ class LLMService:
 
     GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
     GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+    _MODEL_CACHE: Dict[str, Tuple[float, str]] = {}
 
     def _get_keys(self, user_id: str) -> Dict[str, str]:
         s = db.get_user_settings_raw(user_id)
@@ -88,16 +91,23 @@ class LLMService:
         return models
 
     async def pick_best_gemini_model(self, api_key: str, preferred: str = "") -> str:
+        cache_key = hashlib.sha256(f"{api_key}|{preferred}".encode("utf-8")).hexdigest()[:16]
+        cached = self._MODEL_CACHE.get(cache_key)
+        if cached and time.monotonic() - cached[0] < 600.0:
+            return cached[1]
         models = await self.list_gemini_models(api_key)
         available_ids = [m["id"] for m in models]
+        chosen = "gemini-2.5-flash"
         if preferred and preferred in available_ids:
-            return preferred
-        flash_models = [m["id"] for m in models if m["is_flash"]]
-        if flash_models:
-            return flash_models[0]
-        if available_ids:
-            return available_ids[0]
-        return "gemini-2.5-flash"
+            chosen = preferred
+        else:
+            flash_models = [m["id"] for m in models if m["is_flash"]]
+            if flash_models:
+                chosen = flash_models[0]
+            elif available_ids:
+                chosen = available_ids[0]
+        self._MODEL_CACHE[cache_key] = (time.monotonic(), chosen)
+        return chosen
 
     async def generate_text(
         self,
@@ -205,7 +215,7 @@ class LLMService:
             payload["generationConfig"]["responseMimeType"] = "application/json"
 
         url = f"{self.GEMINI_BASE}/models/{model_id}:generateContent"
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=22.0) as client:
             resp = await client.post(url, params={"key": api_key}, json=payload)
 
         if resp.status_code == 429:
@@ -250,7 +260,7 @@ class LLMService:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=22.0) as client:
             resp = await client.post(
                 self.GROQ_URL,
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import uuid
@@ -166,6 +167,8 @@ def determine_application_route(job: Dict[str, Any], contacts: List[Dict[str, An
 
 async def parse_command(user_id: str, command: str) -> Dict[str, Any]:
     heuristic = _heuristic_parse_command(command)
+    if heuristic.get("intent") != "general_chat":
+        return heuristic
     prompt = f"""Parse the user's command to @CareerPilot into one intent and parameters.
 Intents:
 - find_jobs (params: role, location, count, experience_level, work_mode)
@@ -180,7 +183,10 @@ Intents:
 Command: "{command}"
 Return JSON: {{"intent": "...", "params": {{...}}}}"""
     try:
-        res = await llm_service.generate_json(user_id=user_id, prompt=prompt, temperature=0.1)
+        res = await asyncio.wait_for(
+            llm_service.generate_json(user_id=user_id, prompt=prompt, temperature=0.1),
+            timeout=10.0,
+        )
         data = res["data"]
         if isinstance(data, dict) and data.get("intent"):
             return data
@@ -455,15 +461,20 @@ async def handle_careerpilot_command(
                 _finish_activity(aid2, user_id, "failed", str(resume_err))
                 raise ValueError(str(resume_err))
 
-            # Automated connected HR Radar discovery running cleanly with each job search
+            # Automated connected HR Radar discovery bounded tightly within request budget
             hr_found = 0
             try:
-                hr_rad = await discover_hr_posts(
-                    user_id=user_id,
-                    role_query=params.get("role") or "",
-                    location=params.get("location") or "India",
-                    limit=15,
-                    conversation_id=conv_id or None,
+                hr_rad = await asyncio.wait_for(
+                    discover_hr_posts(
+                        user_id=user_id,
+                        role_query=params.get("role") or "",
+                        location=params.get("location") or "India",
+                        limit=10,
+                        conversation_id=conv_id or None,
+                        use_llm=False,
+                        allow_company_crawl=False,
+                    ),
+                    timeout=10.0,
                 )
                 hr_found = hr_rad.get("relevant_count", 0)
             except Exception:

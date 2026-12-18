@@ -345,23 +345,30 @@ async def analyze_hr_post(
     post_date: str = "",
     source_name: str = "LinkedIn Post",
     conversation_id: Optional[str] = None,
+    use_llm: bool = True,
+    allow_company_crawl: bool = True,
+    prefetched_ctx: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    profile = db.select_one("profiles", id=user_id) or {}
-    if conversation_id:
-        conv = db.get_conversation(user_id, conversation_id)
-        rid = (conv or {}).get("resume_id")
-        if rid:
-            r_doc = db.select_one("resumes", id=rid, user_id=user_id)
-            sd = (r_doc or {}).get("structured_data") or {}
-            if sd.get("skills"):
-                profile = {**profile, "skills": sd.get("skills"), "projects": sd.get("projects") or profile.get("projects", [])}
+    ctx = prefetched_ctx or {}
+    profile = ctx.get("profile")
+    if profile is None:
+        profile = db.select_one("profiles", id=user_id) or {}
+        if conversation_id:
+            conv = db.get_conversation(user_id, conversation_id)
+            rid = (conv or {}).get("resume_id")
+            if rid:
+                r_doc = db.select_one("resumes", id=rid, user_id=user_id)
+                sd = (r_doc or {}).get("structured_data") or {}
+                if sd.get("skills"):
+                    profile = {**profile, "skills": sd.get("skills"), "projects": sd.get("projects") or profile.get("projects", [])}
 
     extracted = _extract_post_fields(raw_text, author_name, designation, company, post_url)
     category, hiring_intent = _classify_post_category(raw_text)
 
-    # Optional Gemini refinement without hallucinating unseen facts
-    try:
-        prompt = f"""Analyze this real HR / Recruiter / Hiring post accurately. Never invent emails, company names, or facts absent from the text.
+    # Optional Gemini refinement without hallucinating unseen facts (enabled for manual post analysis; skipped in fast batch discovery)
+    if use_llm:
+        try:
+            prompt = f"""Analyze this real HR / Recruiter / Hiring post accurately. Never invent emails, company names, or facts absent from the text.
 
 Post Text:
 {raw_text[:2800]}
@@ -381,25 +388,28 @@ Return JSON: {{
   "experience_requirements": string,
   "location": string
 }}"""
-        res = await llm_service.generate_json(
-            user_id=user_id,
-            prompt=prompt,
-            system_instruction="You classify hiring and networking posts honestly without inventing details.",
-            temperature=0.1,
-        )
-        d = res.get("data") or {}
-        if d.get("category") in POST_CATEGORIES:
-            category = d["category"]
-        if d.get("hiring_intent"):
-            hiring_intent = d["hiring_intent"]
-        for k in ("author_name", "designation", "company", "job_title", "experience_requirements", "location"):
-            if d.get(k) and d[k].lower() not in ("unknown", "n/a", ""):
-                extracted[k] = d[k]
-        if d.get("required_skills"):
-            merged = list(dict.fromkeys([*(extracted["required_skills"] or []), *d["required_skills"]]))
-            extracted["required_skills"] = merged[:15]
-    except (LLMNotConfiguredError, LLMQuotaError, Exception):
-        pass
+            res = await asyncio.wait_for(
+                llm_service.generate_json(
+                    user_id=user_id,
+                    prompt=prompt,
+                    system_instruction="You classify hiring and networking posts honestly without inventing details.",
+                    temperature=0.1,
+                ),
+                timeout=12.0,
+            )
+            d = res.get("data") or {}
+            if d.get("category") in POST_CATEGORIES:
+                category = d["category"]
+            if d.get("hiring_intent"):
+                hiring_intent = d["hiring_intent"]
+            for k in ("author_name", "designation", "company", "job_title", "experience_requirements", "location"):
+                if d.get(k) and d[k].lower() not in ("unknown", "n/a", ""):
+                    extracted[k] = d[k]
+            if d.get("required_skills"):
+                merged = list(dict.fromkeys([*(extracted["required_skills"] or []), *d["required_skills"]]))
+                extracted["required_skills"] = merged[:15]
+        except (LLMNotConfiguredError, LLMQuotaError, asyncio.TimeoutError, Exception):
+            pass
 
     user_skills_low = {s.lower().strip() for s in (profile.get("skills") or []) if s}
     req_skills = extracted.get("required_skills") or []
@@ -422,9 +432,9 @@ Return JSON: {{
     company_official_contacts: List[Dict[str, Any]] = []
     app_u = extracted.get("application_url") or ""
     non_company_hosts = ("linkedin.com", "github.com", "news.ycombinator.com", "remotive.com", "arbeitnow.com", "greenhouse.io", "lever.co", "bit.ly", "t.co", "youtube.com")
-    if not extracted.get("public_email") and app_u.startswith("http") and not any(h in app_u.lower() for h in non_company_hosts):
+    if allow_company_crawl and not extracted.get("public_email") and app_u.startswith("http") and not any(h in app_u.lower() for h in non_company_hosts):
         try:
-            res_contacts = await _crawl_company_public_contacts(app_u, extracted.get("company") or "Company")
+            res_contacts = await asyncio.wait_for(_crawl_company_public_contacts(app_u, extracted.get("company") or "Company"), timeout=5.0)
             company_official_contacts = res_contacts.get("team_contacts") or []
             if company_official_contacts:
                 top_c = company_official_contacts[0]
@@ -451,13 +461,15 @@ Return JSON: {{
     else:
         default_status = "NEEDS_REVIEW"
 
-    user_jobs = db.select_all("jobs", user_id=user_id)
-    if conversation_id:
-        c_row = db.get_conversation(user_id, conversation_id)
-        c_jids = set(((c_row or {}).get("workflow_state") or {}).get("job_ids") or [])
-        cand_jobs = [j for j in user_jobs if j["id"] in c_jids]
-    else:
-        cand_jobs = user_jobs
+    cand_jobs = ctx.get("cand_jobs")
+    if cand_jobs is None:
+        user_jobs = db.select_all("jobs", user_id=user_id)
+        if conversation_id:
+            c_row = db.get_conversation(user_id, conversation_id)
+            c_jids = set(((c_row or {}).get("workflow_state") or {}).get("job_ids") or [])
+            cand_jobs = [j for j in user_jobs if j["id"] in c_jids]
+        else:
+            cand_jobs = user_jobs
     linked_job = None
     comp_low = (extracted.get("company") or "").lower()
     for j in cand_jobs:
@@ -474,7 +486,9 @@ Return JSON: {{
     now = utc_now()
     fresh_bucket, fresh_hours = classify_freshness(post_date or now[:10])
     # Deduplicate by canonical post_url + conversation_id
-    existing_rows = db.select_all("saved_searches", user_id=user_id)
+    existing_rows = ctx.get("existing_rows")
+    if existing_rows is None:
+        existing_rows = db.select_all("saved_searches", user_id=user_id)
     canon_post = _canonical_url(post_url) if post_url else ""
     existing_match = None
     for er in existing_rows:
@@ -556,6 +570,7 @@ Return JSON: {{
     }
 
     # Priority 9 bidirectional linking: update job.match_breakdown.v2_meta with linked HR post
+    use_async_sb = db.active_mode == "supabase"
     if linked_job:
         mb = dict(linked_job.get("match_breakdown") or {})
         v2 = dict(mb.get("v2_meta") or {})
@@ -564,27 +579,32 @@ Return JSON: {{
             v2["linked_hr_author"] = extracted["author_name"]
             v2["linked_hr_url"] = post_url or li_prof_url
             mb["v2_meta"] = v2
-            db.update_by_id("jobs", linked_job["id"], user_id, {"match_breakdown": mb})
+            if use_async_sb:
+                await asyncio.to_thread(db.update_by_id, "jobs", linked_job["id"], user_id, {"match_breakdown": mb})
+            else:
+                db.update_by_id("jobs", linked_job["id"], user_id, {"match_breakdown": mb})
 
-    saved = db.upsert(
-        "saved_searches",
-        {
-            "id": post_id,
-            "user_id": user_id,
-            "query": HR_RADAR_QUERY_TAG,
-            "filters": payload,
-            "source_status": {"category": category, "relevance_score": relevance_score},
-            "results_count": relevance_score,
-            "created_at": now,
-        },
-    )
+    save_row = {
+        "id": post_id,
+        "user_id": user_id,
+        "query": HR_RADAR_QUERY_TAG,
+        "filters": payload,
+        "source_status": {"category": category, "relevance_score": relevance_score},
+        "results_count": relevance_score,
+        "created_at": now,
+    }
+    saved = await asyncio.to_thread(db.upsert, "saved_searches", save_row) if use_async_sb else db.upsert("saved_searches", save_row)
     out = _to_hr_radar_view(saved)
 
     if relevance_score >= 60 and category != "IRRELEVANT" and default_status != "SKIPPED":
         role_display = out["job_title"] or (out["required_skills"][0] + " Opportunity" if out["required_skills"] else "Hiring Signal")
         notif_title = f"HR Radar ({category}): {out['author_name']} — {role_display}"
-        existing_notifs = db.select_all("notifications", user_id=user_id)
-        if not any((n.get("title") or "").lower() == notif_title.lower() for n in existing_notifs):
+        seen_notif_titles = ctx.get("seen_notif_titles")
+        if seen_notif_titles is None:
+            existing_notifs = db.select_all("notifications", user_id=user_id)
+            seen_notif_titles = {(n.get("title") or "").lower() for n in existing_notifs}
+        if notif_title.lower() not in seen_notif_titles:
+            seen_notif_titles.add(notif_title.lower())
             # Priority 11: all 12 explicit notification fields
             notif_msg = (
                 f"Title: {role_display} | Company: {out['company']} | HR: {out['author_name']} | "
@@ -595,19 +615,20 @@ Return JSON: {{
                 f"Apply: {out['application_url'] or out['linked_job_url'] or 'Contact HR first'} | "
                 f"Recommended Action: {out['recommended_strategy']}"
             )
-            db.upsert(
-                "notifications",
-                {
-                    "id": str(uuid.uuid4()),
-                    "user_id": user_id,
-                    "title": notif_title[:160],
-                    "message": notif_msg[:1200],
-                    "kind": "hr_radar",
-                    "read": False,
-                    "action_url": out["post_url"] or out["application_url"] or "/",
-                    "created_at": utc_now(),
-                },
-            )
+            notif_row = {
+                "id": str(uuid.uuid4()),
+                "user_id": user_id,
+                "title": notif_title[:160],
+                "message": notif_msg[:1200],
+                "kind": "hr_radar",
+                "read": False,
+                "action_url": out["post_url"] or out["application_url"] or "/",
+                "created_at": utc_now(),
+            }
+            if use_async_sb:
+                await asyncio.to_thread(db.upsert, "notifications", notif_row)
+            else:
+                db.upsert("notifications", notif_row)
     return out
 
 
@@ -847,6 +868,8 @@ async def discover_hr_posts(
     location: str = "India",
     limit: int = 25,
     conversation_id: Optional[str] = None,
+    use_llm: bool = False,
+    allow_company_crawl: bool = False,
 ) -> Dict[str, Any]:
     """Automated skill-based HR Radar discovery across accessible public hiring signal streams (zero manual pasting)."""
     queries = _build_skill_queries_from_resume(user_id, role_query, conversation_id)
@@ -863,19 +886,45 @@ async def discover_hr_posts(
     if saved_st.get("status") != "not_configured":
         source_statuses.append(saved_st)
 
-    analyzed_posts: List[Dict[str, Any]] = []
-    relevant_posts: List[Dict[str, Any]] = []
-    rejected_count = 0
-    seen_u = set()
-    target_cap = max(5, min(50, limit))
+    # Pre-fetch shared user profile, conversation resume, jobs, existing HR rows, and notifications once for the whole batch
+    profile = db.select_one("profiles", id=user_id) or {}
+    conv = db.get_conversation(user_id, conversation_id) if conversation_id else None
+    rid = (conv or {}).get("resume_id")
+    if rid:
+        r_doc = db.select_one("resumes", id=rid, user_id=user_id)
+        sd = (r_doc or {}).get("structured_data") or {}
+        if sd.get("skills"):
+            profile = {**profile, "skills": sd.get("skills"), "projects": sd.get("projects") or profile.get("projects", [])}
+    user_jobs = db.select_all("jobs", user_id=user_id)
+    if conversation_id:
+        c_jids = set(((conv or {}).get("workflow_state") or {}).get("job_ids") or [])
+        cand_jobs = [j for j in user_jobs if j["id"] in c_jids]
+    else:
+        cand_jobs = user_jobs
+    existing_rows = db.select_all("saved_searches", user_id=user_id)
+    existing_notifs = db.select_all("notifications", user_id=user_id)
+    prefetched_ctx = {
+        "profile": profile,
+        "cand_jobs": cand_jobs,
+        "existing_rows": existing_rows,
+        "seen_notif_titles": {(n.get("title") or "").lower() for n in existing_notifs},
+    }
 
+    target_cap = max(5, min(50, limit))
+    seen_u = set()
+    selected_hits: List[Dict[str, Any]] = []
     for hit in all_hits:
         cu = _canonical_url(hit.get("post_url", ""))
         if cu and cu in seen_u:
             continue
         if cu:
             seen_u.add(cu)
-        post = await analyze_hr_post(
+        selected_hits.append(hit)
+        if len(selected_hits) >= target_cap:
+            break
+
+    async def _run_hit(hit: Dict[str, Any]) -> Dict[str, Any]:
+        return await analyze_hr_post(
             user_id=user_id,
             raw_text=hit.get("raw_text", ""),
             post_url=hit.get("post_url", ""),
@@ -885,14 +934,30 @@ async def discover_hr_posts(
             post_date=hit.get("post_date", ""),
             source_name=hit.get("source_name", "Public Hiring Signal"),
             conversation_id=conversation_id,
+            use_llm=use_llm,
+            allow_company_crawl=allow_company_crawl,
+            prefetched_ctx=prefetched_ctx,
         )
-        analyzed_posts.append(post)
+
+    if db.active_mode == "supabase" and len(selected_hits) > 1:
+        sem = asyncio.Semaphore(5)
+
+        async def _bounded_hit(h: Dict[str, Any]) -> Dict[str, Any]:
+            async with sem:
+                return await _run_hit(h)
+
+        raw_posts = await asyncio.gather(*[_bounded_hit(h) for h in selected_hits], return_exceptions=True)
+        analyzed_posts = [p for p in raw_posts if isinstance(p, dict)]
+    else:
+        analyzed_posts = [await _run_hit(h) for h in selected_hits]
+
+    relevant_posts: List[Dict[str, Any]] = []
+    rejected_count = 0
+    for post in analyzed_posts:
         if post.get("approval_status") in ("SKIPPED", "REJECTED") or post.get("category") == "IRRELEVANT":
             rejected_count += 1
         else:
             relevant_posts.append(post)
-        if len(analyzed_posts) >= target_cap:
-            break
 
     try:
         record_linkedin_sync_status(user_id, ok=True)
