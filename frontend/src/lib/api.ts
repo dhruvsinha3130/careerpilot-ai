@@ -1,18 +1,19 @@
+const IS_PRODUCTION = process.env.NODE_ENV === "production";
 const ENV_API_URL = (process.env.NEXT_PUBLIC_API_URL || "").trim().replace(/\/$/, "");
 
 export function isLocalHostname(): boolean {
-  if (typeof window === "undefined") return false;
+  if (IS_PRODUCTION || typeof window === "undefined") return false;
   const h = window.location.hostname;
   return h === "localhost" || h === "127.0.0.1" || h === "[::1]";
 }
 
-export const DEFAULT_API_BASE = ENV_API_URL || "http://localhost:8000";
+export const DEFAULT_API_BASE = ENV_API_URL || (IS_PRODUCTION ? "" : "http://localhost:8000");
 
 export const API_BASE = DEFAULT_API_BASE;
 
 export function getActiveApiBase(): string {
   if (typeof window !== "undefined") {
-    if (isLocalHostname()) {
+    if (!IS_PRODUCTION && isLocalHostname()) {
       const cached = sessionStorage.getItem("cp_api_base");
       if (cached) return cached;
       return DEFAULT_API_BASE;
@@ -33,7 +34,7 @@ export function requireActiveApiBase(): string {
 }
 
 async function resolveWorkingLocalBase(): Promise<string | null> {
-  if (typeof window === "undefined" || !isLocalHostname()) return null;
+  if (IS_PRODUCTION || typeof window === "undefined" || !isLocalHostname()) return null;
   const candidates = Array.from(
     new Set([
       getActiveApiBase(),
