@@ -120,13 +120,49 @@ def _heuristic_parse_command(command: str) -> Dict[str, Any]:
     if any(k in low for k in ("match", "score jobs", "rank jobs")):
         return {"intent": "match_jobs", "params": {}}
     if any(k in low for k in ("find", "search", "jobs", "openings", "internships", "hiring", "similar jobs")):
-        role = re.sub(r"@?careerpilot", "", command, flags=re.I)
-        role = re.sub(r"\b(find|me|the|latest|more|similar|requiring|search|for|get|\d+|0[-–]1\s*years?|years?|fresher[s]?|jobs?|openings?|in\s+[a-zA-Z\s]+)\b", " ", role, flags=re.I)
-        role = re.sub(r"\s+", " ", role).strip(" .,")
-        exp = "fresher" if any(k in low for k in ("fresher", "0-1", "0–1", "entry", "junior", "graduate")) else ("internship" if "intern" in low else "")
-        wm = "remote" if "remote" in low else ""
+        # Parse structured long preference-driven prompts (e.g. "Prioritize Python Developer, AI/ML Engineer...") cleanly
+        prio_m = re.search(r"prioritiz(?:e|ing)\s+([^.;\n]+)", command, re.I)
+        if prio_m:
+            raw_roles = re.sub(r"\broles?\b.*$", "", prio_m.group(1), flags=re.I).strip()
+            parts = [re.sub(r"^and\s+", "", p.strip(), flags=re.I) for p in re.split(r",|\band\b", raw_roles) if p.strip()]
+            role = parts[0] if parts else ""
+        elif "saved preferences" in low or "uploaded resume" in low:
+            role = ""
+        else:
+            role = re.sub(r"@?careerpilot", "", command, flags=re.I)
+            role = re.sub(r"\bin\s+[a-zA-Z\s,–-]+?(?=\s+(?:with|for|based|prioritiz|match)|\.|,|$)", " ", role, flags=re.I)
+            role = re.sub(r"\b(find|me|the|latest|more|similar|relevant|friendly|fresher-friendly|requiring|search|for|get|\d+|0[-–]1\s*years?|years?|fresher[s]?|entry[- ]?level|jobs?|job\s+opportunities|opportunities|openings?)\b", " ", role, flags=re.I)
+            role = re.sub(r"\s+", " ", role).strip(" .,")
+            if len(role.split()) > 5:
+                role = " ".join(role.split()[:4])
+
+        # Clean location extraction that stops cleanly before "based on" / "with" / "for"
+        clean_loc = ""
+        loc_m2 = re.search(r"\bin\s+([a-zA-Z\s,–-]+?)(?:\s+(?:based\s+on|with|for|prioritiz|match)|\.|$)", command, re.I)
+        if loc_m2:
+            clean_loc = loc_m2.group(1).strip().strip(",")
+        else:
+            clean_loc = loc
+        clean_loc = clean_loc.replace("Pan India", "India").replace("Remote – India", "Remote India")
+
+        exp = (
+            "fresher"
+            if any(k in low for k in ("fresher", "0-1", "0–1", "entry", "junior", "graduate"))
+            else ("internship" if "intern" in low else "")
+        )
+        wm = "remote" if ("remote" in low and "pan india" not in low) else ""
         days_w = 1 if ("24h" in low or "24 hour" in low) else (3 if "latest" in low else None)
-        return {"intent": "find_jobs", "params": {"role": role, "location": loc, "count": min(max(count, 5), 55), "experience_level": exp, "work_mode": wm, "posted_within_days": days_w}}
+        return {
+            "intent": "find_jobs",
+            "params": {
+                "role": role,
+                "location": clean_loc,
+                "count": min(max(count, 5), 55),
+                "experience_level": exp,
+                "work_mode": wm,
+                "posted_within_days": days_w,
+            },
+        }
     return {"intent": "general_chat", "params": {}}
 
 

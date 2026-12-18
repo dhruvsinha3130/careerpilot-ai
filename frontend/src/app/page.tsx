@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import dynamic from "next/dynamic";
 import {
   ArrowUp,
@@ -13,6 +14,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   Cpu,
   Download,
@@ -32,6 +34,7 @@ import {
   RefreshCw,
   Rocket,
   Save,
+  Search,
   Send,
   ShieldCheck,
   SlidersHorizontal,
@@ -53,6 +56,17 @@ import {
   initializeBackendConnection,
   subscribeConnectionState,
 } from "@/lib/backendConnection";
+import {
+  ALL_PRESET_ROLES,
+  buildSmartDefaultPrompt,
+  DEFAULT_FALLBACK_PROMPT,
+  EMPLOYMENT_TYPE_OPTIONS,
+  EXPERIENCE_OPTIONS,
+  INDUSTRY_OPTIONS,
+  LOCATION_OPTIONS,
+  QUICK_PROMPT_SUGGESTIONS,
+  WORK_MODE_OPTIONS,
+} from "@/lib/preferencesCatalog";
 import { ACTIVE_CONV_KEY, dispatchActiveConversation } from "@/components/AppShell";
 import { PrimaryButton, SecondaryButton, SimpleMarkdown, StatusPill } from "@/components/ui";
 import CareerPilotEmblem from "@/components/CareerPilotEmblem";
@@ -61,18 +75,6 @@ import MatchScoreRing from "@/components/MatchScoreRing";
 const AgentConstellation = dynamic(() => import("@/components/AgentConstellation"), {
   ssr: false,
 });
-
-const ROLE_CHIPS = ["Python Developer", "AI/ML Engineer", "Full Stack Developer", "Data Analyst", "Software Developer"];
-const EXPERIENCE_CHIPS = [
-  { id: "fresher", label: "Fresher" },
-  { id: "internship", label: "Internship" },
-  { id: "entry", label: "0–1 years" },
-  { id: "mid", label: "1–2 years" },
-  { id: "senior", label: "Experienced" },
-];
-const LOCATION_CHIPS = ["India", "Bangalore", "Hyderabad", "Pune", "Delhi NCR", "Remote"];
-const WORK_MODES = ["any", "remote", "hybrid", "onsite"];
-const JOB_TYPES = ["full-time", "internship", "contract"];
 const TRACKER_STAGES = [
   "Shortlisted",
   "Company researched",
@@ -154,14 +156,18 @@ export default function IndependentProjectChatWorkspace() {
   const [loadingAgents, setLoadingAgents] = useState(false);
 
   const [tab, setTab] = useState<WorkspaceTab>("chat");
-  const [loading, setLoading] = useState(true);
+  const [restoringHistory, setRestoringHistory] = useState(false);
   const [restoreError, setRestoreError] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const requestSeqRef = useRef(0);
+  const userEditedCommandRef = useRef(false);
+  const [accountPrefs, setAccountPrefs] = useState<any>({});
+  const [accountHasResume, setAccountHasResume] = useState(false);
+  const [accountResumeName, setAccountResumeName] = useState("");
 
-  // Composer & upload state
-  const [command, setCommand] = useState("");
+  // Composer & upload state (pre-filled with editable Smart Default Prompt, never auto-submitted)
+  const [command, setCommand] = useState(DEFAULT_FALLBACK_PROMPT);
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -172,13 +178,17 @@ export default function IndependentProjectChatWorkspace() {
 
   // Preferences state
   const [showPrefCard, setShowPrefCard] = useState(false);
+  const [prefSearch, setPrefSearch] = useState("");
   const [selRoles, setSelRoles] = useState<string[]>([]);
   const [customRole, setCustomRole] = useState("");
   const [selExp, setSelExp] = useState("entry");
   const [selLocs, setSelLocs] = useState<string[]>([]);
   const [customLoc, setCustomLoc] = useState("");
+  const [selIndustries, setSelIndustries] = useState<string[]>([]);
   const [selWorkMode, setSelWorkMode] = useState("any");
-  const [selJobType, setSelJobType] = useState("full-time");
+  const [selEmpTypes, setSelEmpTypes] = useState<string[]>(["Full-time"]);
+  const [salaryMin, setSalaryMin] = useState("");
+  const [salaryMax, setSalaryMax] = useState("");
 
   // Jobs filter state
   const [jobFilter, setJobFilter] = useState<"all" | "suitable" | "remote">("all");
@@ -251,24 +261,36 @@ export default function IndependentProjectChatWorkspace() {
     setBatchSummary(null);
     setRoleReadiness([]);
     setLinkedinMonitoring(null);
-    setSelRoles([]);
-    setSelLocs([]);
-    setSelExp("entry");
-    setSelWorkMode("any");
-    setSelJobType("full-time");
+    setSelRoles(accountPrefs?.target_roles || []);
+    setSelLocs(accountPrefs?.preferred_locations || []);
+    setSelIndustries(accountPrefs?.preferred_industries || []);
+    setSelExp(accountPrefs?.experience_level || "entry");
+    setSelWorkMode(accountPrefs?.work_mode || "any");
+    setSelEmpTypes(
+      Array.isArray(accountPrefs?.employment_types) && accountPrefs.employment_types.length
+        ? accountPrefs.employment_types
+        : accountPrefs?.employment_type
+        ? [String(accountPrefs.employment_type)]
+        : ["Full-time"]
+    );
+    setSalaryMin(accountPrefs?.salary_min || "");
+    setSalaryMax(accountPrefs?.salary_max || "");
+    userEditedCommandRef.current = false;
+    setCommand(buildSmartDefaultPrompt(accountPrefs));
     setUploadConfirmed(null);
     setShowPrefCard(false);
     setTab("chat");
-  }, []);
+  }, [accountPrefs]);
 
   const applySnapshot = useCallback((snap: any) => {
     const c = snap?.conversation || null;
     if (c?.id) loadedConvIdRef.current = c.id;
     setConversation(c);
-    setMessages(snap?.messages || []);
+    const snapMsgs = snap?.messages || [];
+    setMessages(snapMsgs);
     setHasMoreMessages(Boolean(snap?.has_more_messages));
     setResume(snap?.resume || null);
-    const pr = snap?.preferences || {};
+    const pr = { ...(accountPrefs || {}), ...(snap?.preferences || {}) };
     setPreferences(pr);
     setAnalysis(snap?.analysis || null);
     const jList = snap?.jobs || [];
@@ -288,9 +310,21 @@ export default function IndependentProjectChatWorkspace() {
 
     setSelRoles(pr.target_roles || []);
     setSelLocs(pr.preferred_locations || []);
+    setSelIndustries(pr.preferred_industries || []);
     setSelExp(pr.experience_level || "entry");
     setSelWorkMode(pr.work_mode || "any");
-    setSelJobType(pr.employment_type || "full-time");
+    setSelEmpTypes(
+      Array.isArray(pr.employment_types) && pr.employment_types.length
+        ? pr.employment_types
+        : pr.employment_type
+        ? [String(pr.employment_type)]
+        : ["Full-time"]
+    );
+    setSalaryMin(pr.salary_min || "");
+    setSalaryMax(pr.salary_max || "");
+    if (!userEditedCommandRef.current && snapMsgs.length === 0) {
+      setCommand(buildSmartDefaultPrompt(pr, snap?.resume));
+    }
 
     setActiveCustId((prev) => {
       if (crList.length > 0 && !crList.some((r: any) => r.id === prev)) {
@@ -315,29 +349,28 @@ export default function IndependentProjectChatWorkspace() {
     const ctrl = new AbortController();
     abortCtrlRef.current = ctrl;
 
+    const idToLoad = targetId ?? (typeof window !== "undefined" ? localStorage.getItem(ACTIVE_CONV_KEY) || "" : "");
+    // Stay directly on the Instant Dashboard after fresh login when no specific chat is active
+    if (!idToLoad) {
+      setRestoringHistory(false);
+      setRestoreError("");
+      setConvId("");
+      return;
+    }
+
     if (!silent) {
-      setLoading(true);
+      setRestoringHistory(true);
       setRestoreError("");
     }
     setError("");
     try {
-      let idToLoad = targetId ?? (typeof window !== "undefined" ? localStorage.getItem(ACTIVE_CONV_KEY) || "" : "");
-      if (!idToLoad) {
-        const listRes = await apiFetch("/api/conversations", { signal: ctrl.signal });
-        if (seq !== requestSeqRef.current) return;
-        const existing = listRes.conversations || [];
-        if (existing.length > 0) {
-          idToLoad = existing[0].id;
-          if (typeof window !== "undefined") localStorage.setItem(ACTIVE_CONV_KEY, idToLoad);
-        } else {
-          setConvId("");
-          resetEmptyState();
-          return;
-        }
-      }
       setConvId(idToLoad);
       loadedConvIdRef.current = idToLoad;
-      const snap = await apiFetch(`/api/conversations/${idToLoad}?msg_limit=50&msg_offset=0`, { signal: ctrl.signal });
+      const snap = await apiFetch(`/api/conversations/${idToLoad}?msg_limit=50&msg_offset=0`, {
+        signal: ctrl.signal,
+        timeoutMs: 35000,
+        retries: 1,
+      });
       if (seq !== requestSeqRef.current) return;
       applySnapshot(snap);
     } catch (err: any) {
@@ -347,13 +380,12 @@ export default function IndependentProjectChatWorkspace() {
         setConvId("");
         resetEmptyState();
       } else {
-        const msg = err.message || "Could not load conversation.";
+        const msg = err.message || "Could not restore previous conversation.";
         if (!silent) setRestoreError(msg);
-        setError(msg);
       }
     } finally {
       if (seq === requestSeqRef.current) {
-        setLoading(false);
+        setRestoringHistory(false);
       }
     }
   }, [applySnapshot, resetEmptyState]);
@@ -396,7 +428,7 @@ export default function IndependentProjectChatWorkspace() {
       if (!nextId) {
         requestSeqRef.current++;
         abortCtrlRef.current?.abort();
-        setLoading(false);
+        setRestoringHistory(false);
         setRestoreError("");
         setConvId("");
         resetEmptyState();
@@ -437,13 +469,42 @@ export default function IndependentProjectChatWorkspace() {
 
   const fetchNotificationsAndProfile = useCallback(async () => {
     try {
-      const [nRes, pRes] = await Promise.all([
-        apiFetch("/api/notifications"),
-        apiFetch("/api/profile"),
+      const [nRes, pRes, rRes] = await Promise.all([
+        apiFetch("/api/notifications", { timeoutMs: 20000 }),
+        apiFetch("/api/profile", { timeoutMs: 20000 }),
+        apiFetch("/api/resumes", { timeoutMs: 20000 }).catch(() => null),
       ]);
       const list = nRes?.notifications || [];
       setNotifications(list);
       setUserProfile(pRes?.profile || {});
+      const savedPr = pRes?.preferences || {};
+      setAccountPrefs(savedPr);
+
+      const resumesList = rRes?.resumes || [];
+      const origRes = resumesList.find((r: any) => r.is_original) || resumesList[0] || null;
+      if (origRes) {
+        setAccountHasResume(true);
+        setAccountResumeName(origRes.file_name || "Resume uploaded");
+      }
+
+      if (!convId && (savedPr.target_roles?.length || savedPr.preferred_locations?.length || savedPr.preferred_industries?.length)) {
+        setPreferences((prev: any) => (Object.keys(prev || {}).length ? prev : savedPr));
+        setSelRoles((prev) => (prev.length ? prev : savedPr.target_roles || []));
+        setSelLocs((prev) => (prev.length ? prev : savedPr.preferred_locations || []));
+        setSelIndustries((prev) => (prev.length ? prev : savedPr.preferred_industries || []));
+        setSelExp((prev) => (prev === "entry" && savedPr.experience_level ? savedPr.experience_level : prev));
+        setSelWorkMode((prev) => (prev === "any" && savedPr.work_mode ? savedPr.work_mode : prev));
+        if (Array.isArray(savedPr.employment_types) && savedPr.employment_types.length) {
+          setSelEmpTypes(savedPr.employment_types);
+        }
+        if (savedPr.salary_min) setSalaryMin(savedPr.salary_min);
+        if (savedPr.salary_max) setSalaryMax(savedPr.salary_max);
+      }
+
+      if (!userEditedCommandRef.current && messages.length === 0) {
+        setCommand(buildSmartDefaultPrompt(savedPr, origRes));
+      }
+
       if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
         for (const n of list) {
           if (!n.read && n.kind?.startsWith("job_alert") && !seenBrowserNotifIdsRef.current.has(n.id)) {
@@ -457,15 +518,24 @@ export default function IndependentProjectChatWorkspace() {
         }
       }
     } catch {
-      // silent background notif check
+      // silent background profile/notif sync
     }
-  }, []);
+  }, [convId, messages.length]);
 
   useEffect(() => {
     fetchNotificationsAndProfile();
     const timer = setInterval(fetchNotificationsAndProfile, 45000);
     return () => clearInterval(timer);
   }, [fetchNotificationsAndProfile]);
+
+  useEffect(() => {
+    if (connSnap.state === "connected") {
+      fetchNotificationsAndProfile();
+      if (restoreError && convId) {
+        loadConversation(convId, false);
+      }
+    }
+  }, [connSnap.state, fetchNotificationsAndProfile, restoreError, convId, loadConversation]);
 
   const toggleConversationMonitor = async (intervalMinutes = 60) => {
     setBusyKey("monitor-toggle");
@@ -492,7 +562,7 @@ export default function IndependentProjectChatWorkspace() {
             location: loc,
             experience_level: preferences?.experience_level || selExp || "entry",
             work_mode: preferences?.work_mode || selWorkMode || "any",
-            employment_type: preferences?.employment_type || selJobType || "full-time",
+            employment_type: (preferences?.employment_type || selEmpTypes[0] || "full-time").toLowerCase(),
             interval_minutes: intervalMinutes,
             enabled: true,
             auto_prepare: true,
@@ -529,7 +599,7 @@ export default function IndependentProjectChatWorkspace() {
             location: loc,
             experience_level: preferences?.experience_level || selExp || "entry",
             work_mode: preferences?.work_mode || selWorkMode || "any",
-            employment_type: preferences?.employment_type || selJobType || "full-time",
+            employment_type: (preferences?.employment_type || selEmpTypes[0] || "full-time").toLowerCase(),
             interval_minutes: 60,
             enabled: true,
             auto_prepare: true,
@@ -652,38 +722,59 @@ export default function IndependentProjectChatWorkspace() {
     }
   };
 
-  const confirmPreferencesAndSearch = async (autoSearch = true) => {
+  const confirmPreferencesAndSearch = async (autoSearch = false) => {
     const roles = customRole.trim() ? Array.from(new Set([...selRoles, customRole.trim()])) : selRoles;
     const locs = customLoc.trim() ? Array.from(new Set([...selLocs, customLoc.trim()])) : selLocs;
     if (!roles.length) {
       setError("Please choose or enter at least one target job role.");
       return;
     }
+    const composedSalary =
+      salaryMin.trim() || salaryMax.trim()
+        ? `${salaryMin.trim() || "Open"} - ${salaryMax.trim() || "Open"}`
+        : "";
     setBusyKey("prefs");
     setError("");
     try {
-      const cid = await ensureConversation(`${roles[0]} Jobs`);
-      await apiFetch("/api/preferences", {
+      const payload = {
+        target_roles: roles,
+        skills: resume?.structured_data?.skills || accountPrefs?.skills || [],
+        preferred_locations: locs,
+        preferred_industries: selIndustries,
+        experience_level: selExp,
+        work_mode: selWorkMode,
+        work_modes: selWorkMode === "any" ? [] : [selWorkMode],
+        employment_type: (selEmpTypes[0] || "Full-time").toLowerCase(),
+        employment_types: selEmpTypes,
+        expected_salary: composedSalary,
+        salary_min: salaryMin.trim(),
+        salary_max: salaryMax.trim(),
+      };
+      const cid = convId ? await ensureConversation(`${roles[0]} Jobs`) : "";
+      const res = await apiFetch("/api/preferences", {
         method: "PUT",
         body: JSON.stringify({
-          target_roles: roles,
-          skills: resume?.structured_data?.skills || [],
-          preferred_locations: locs,
-          experience_level: selExp,
-          work_mode: selWorkMode,
-          employment_type: selJobType,
-          conversation_id: cid,
+          ...payload,
+          ...(cid ? { conversation_id: cid } : {}),
         }),
       });
+      const savedPrefs = res?.preferences || payload;
+      setAccountPrefs(savedPrefs);
+      setPreferences(savedPrefs);
       setCustomRole("");
       setCustomLoc("");
       setShowPrefCard(false);
-      await loadConversation(cid, true);
+      if (cid) {
+        await loadConversation(cid, true);
+      }
+      if (!userEditedCommandRef.current && messages.length === 0) {
+        setCommand(buildSmartDefaultPrompt(savedPrefs, resume));
+      }
+      setNotice("Preferences saved cleanly and applied to your job search prompt.");
       notifyWorkflowRefresh();
       if (autoSearch) {
-        const locPart = locs.length ? ` in ${locs[0]}` : "";
-        const modePart = selWorkMode !== "any" ? ` ${selWorkMode}` : "";
-        await sendCommand(`@CareerPilot find 20 ${roles[0]}${modePart} jobs${locPart}`, cid);
+        const nextPrompt = buildSmartDefaultPrompt(savedPrefs, resume);
+        await sendCommand(nextPrompt, cid || undefined);
       }
     } catch (err: any) {
       setError(err.message || "Could not save preferences.");
@@ -710,7 +801,10 @@ export default function IndependentProjectChatWorkspace() {
 
     setError("");
     setLastFailedCmd("");
-    if (!override) setCommand("");
+    if (!override) {
+      userEditedCommandRef.current = false;
+      setCommand("");
+    }
     const lowCmd = text.toLowerCase();
     if (lowCmd.includes("find") || lowCmd.includes("job")) setActiveAgentLabel("Job Hunter & Job Matcher (India-First Search)");
     else if (lowCmd.includes("analyze")) setActiveAgentLabel("Resume Analysis Agent");
@@ -1290,20 +1384,51 @@ export default function IndependentProjectChatWorkspace() {
         </div>
       )}
 
+      {messages.length === 0 && tab === "chat" && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {QUICK_PROMPT_SUGGESTIONS.map((sugg) => (
+            <button
+              key={sugg}
+              type="button"
+              onClick={() => {
+                userEditedCommandRef.current = true;
+                setCommand(sugg);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-[#141414] hover:bg-[#191919] border border-[#292929] hover:border-[#E8D27D]/45 text-[11px] text-[#A1A1AA] hover:text-[#E8D27D] transition-colors cursor-pointer"
+            >
+              {sugg}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              userEditedCommandRef.current = false;
+              setCommand(buildSmartDefaultPrompt(preferences?.target_roles?.length ? preferences : accountPrefs, resume));
+            }}
+            className="px-2.5 py-1 rounded-lg bg-[#141414] hover:bg-[#191919] border border-[#292929] text-[11px] text-[#E8D27D] cursor-pointer"
+          >
+            Reset Smart Prompt
+          </button>
+        </div>
+      )}
+
       <div className="rounded-2xl bg-[#161616] border border-[#292929] cp-surface-sheen focus-within:border-[#E8D27D]/60 focus-within:shadow-[0_0_0_1px_rgba(232,210,125,0.2)] px-4 py-3 transition-all duration-200">
         <textarea
-          rows={messages.length === 0 && tab === "chat" ? 2 : 1}
+          rows={messages.length === 0 && tab === "chat" ? 4 : 2}
           value={command}
-          onChange={(e) => setCommand(e.target.value)}
+          onChange={(e) => {
+            userEditedCommandRef.current = true;
+            setCommand(e.target.value);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               sendCommand();
             }
           }}
-          placeholder="Ask CareerPilot: 'Find 20 Python Developer jobs', 'Find 20 more jobs', 'Find HR emails for these companies'..."
+          placeholder="Ask CareerPilot or edit the smart job search prompt above..."
           disabled={sending}
-          className="w-full resize-none bg-transparent text-sm text-[#F5F5F5] placeholder:text-[#71717A] focus:outline-none leading-relaxed"
+          className="w-full resize-y min-h-[44px] max-h-40 bg-transparent text-xs sm:text-sm text-[#F5F5F5] placeholder:text-[#71717A] focus:outline-none leading-relaxed"
         />
         <div className="flex items-center justify-between pt-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -1498,6 +1623,63 @@ export default function IndependentProjectChatWorkspace() {
         </div>
       </div>
 
+      {/* Non-Blocking Render Free Sleep / Reconnect & Background Restoration Banners */}
+      {(connSnap.state === "connecting" ||
+        connSnap.state === "reconnecting" ||
+        (connSnap.state === "failed" && connSnap.failureKind === "cold_start")) && (
+        <div className="mt-3 p-3 rounded-xl bg-[#18160E] border border-[#E8D27D]/30 text-xs text-[#E8D27D] flex flex-wrap items-center justify-between gap-2 cp-toast-enter">
+          <div className="flex items-start gap-2 max-w-2xl">
+            <Clock className="w-4 h-4 shrink-0 mt-0.5 text-[#E8D27D]" />
+            <span className="leading-relaxed">
+              CareerPilot AI is running on a free hosting plan. The backend may take a little longer to wake up after inactivity. Your dashboard is ready — please give it a moment while we reconnect.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-[11px] text-[#A1A1AA]">
+              {connSnap.state === "reconnecting" ? "Reconnecting..." : connSnap.state === "failed" ? "Waiting to reconnect" : "Waking up..."}
+            </span>
+            <button
+              type="button"
+              onClick={() => initializeBackendConnection({ reconnecting: true, force: true })}
+              className="px-2.5 py-1 rounded-lg bg-[#28230F] border border-[#E8D27D]/40 text-[#E8D27D] text-[11px] font-medium cursor-pointer"
+            >
+              Reconnect
+            </button>
+          </div>
+        </div>
+      )}
+
+      {connSnap.state === "failed" && connSnap.failureKind !== "cold_start" && (
+        <div className="mt-3 p-3 rounded-xl bg-[#261616] border border-[#492727] text-xs text-[#E28A8A] flex flex-wrap items-center justify-between gap-2 cp-toast-enter">
+          <span>{connSnap.error || "Unable to connect to the backend right now."}</span>
+          <button
+            type="button"
+            onClick={() => initializeBackendConnection({ reconnecting: true, force: true })}
+            className="px-2.5 py-1 rounded-lg bg-[#28230F] border border-[#E8D27D]/40 text-[#E8D27D] text-[11px] font-medium cursor-pointer shrink-0"
+          >
+            Reconnect
+          </button>
+        </div>
+      )}
+
+      {restoringHistory && (
+        <div className="mt-3 px-3.5 py-2.5 rounded-xl bg-[#141414] border border-[#292929] text-xs text-[#A1A1AA] flex items-center gap-2.5 cp-toast-enter">
+          <Loader2 className="w-3.5 h-3.5 text-[#E8D27D] animate-spin shrink-0" />
+          <span className="leading-relaxed">
+            Welcome back! We&apos;re restoring your previous CareerPilot workspace. This may take a little longer on our free hosting plan. You can continue exploring your dashboard while we load your conversations.
+          </span>
+        </div>
+      )}
+
+      {restoreError && !restoringHistory && (
+        <div className="mt-3 px-3.5 py-2.5 rounded-xl bg-[#261616] border border-[#492727] text-xs text-[#E28A8A] flex flex-wrap items-center justify-between gap-2 cp-toast-enter">
+          <span>{restoreError}</span>
+          <SecondaryButton onClick={() => loadConversation(convId || undefined)} className="!py-1 !px-2.5">
+            <RefreshCw className="w-3 h-3" /> Retry Restore
+          </SecondaryButton>
+        </div>
+      )}
+
       {error && (
         <div className="mt-3 p-3 rounded-xl bg-[#261616] border border-[#492727] text-xs text-[#E28A8A] flex items-center justify-between gap-2 cp-toast-enter">
           <span>{error}</span>
@@ -1524,22 +1706,41 @@ export default function IndependentProjectChatWorkspace() {
         </div>
       )}
 
-      {/* Conversational Job Preferences Card */}
+      {/* Expanded Conversational Job Preferences Drawer */}
       {showPrefCard && (
-        <div className="mt-3 rounded-2xl border border-[#E8D27D]/35 bg-[#141414] cp-surface-sheen cp-modal-enter p-4 space-y-3.5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-[#F5F5F5]">Job Preferences for This Chat</h2>
-            <button type="button" onClick={() => setShowPrefCard(false)} className="text-[#71717A] cursor-pointer"><X className="w-4 h-4" /></button>
+        <div className="mt-3 rounded-2xl border border-[#E8D27D]/35 bg-[#141414] cp-surface-sheen cp-modal-enter p-4 space-y-3.5 max-h-[55vh] overflow-y-auto">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-[#F5F5F5]">Job Search Preferences</h2>
+              <p className="text-[11px] text-[#71717A]">Saved to your Supabase profile and used automatically for searches and your smart prompt.</p>
+            </div>
+            <div className="flex items-center gap-3">
+              <Link href="/preferences" className="text-[11px] text-[#E8D27D] hover:underline">
+                Full Preferences Page →
+              </Link>
+              <button type="button" onClick={() => setShowPrefCard(false)} className="text-[#71717A] cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
           </div>
+
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-2" />
+            <input
+              value={prefSearch}
+              onChange={(e) => setPrefSearch(e.target.value)}
+              placeholder="Filter roles, industries, or cities..."
+              className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#101010] border border-[#292929] text-xs text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
+            />
+          </div>
+
           <div className="space-y-1.5">
             <p className="text-[11px] uppercase tracking-wider text-[#A1A1AA]">Roles</p>
-            <div className="flex flex-wrap gap-1.5">
-              {ROLE_CHIPS.map((r) => (
+            <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+              {ALL_PRESET_ROLES.filter((r) => !prefSearch.trim() || r.toLowerCase().includes(prefSearch.toLowerCase())).map((r) => (
                 <button
                   key={r}
                   type="button"
                   onClick={() => setSelRoles((p) => (p.includes(r) ? p.filter((x) => x !== r) : [...p, r]))}
-                  className={`px-3 py-1 rounded-full text-xs border cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-full text-xs border cursor-pointer ${
                     selRoles.includes(r) ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/50" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"
                   }`}
                 >
@@ -1556,14 +1757,32 @@ export default function IndependentProjectChatWorkspace() {
           </div>
 
           <div className="space-y-1.5">
+            <p className="text-[11px] uppercase tracking-wider text-[#A1A1AA]">Industries (Optional)</p>
+            <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+              {INDUSTRY_OPTIONS.filter((i) => !prefSearch.trim() || i.toLowerCase().includes(prefSearch.toLowerCase())).map((ind) => (
+                <button
+                  key={ind}
+                  type="button"
+                  onClick={() => setSelIndustries((p) => (p.includes(ind) ? p.filter((x) => x !== ind) : [...p, ind]))}
+                  className={`px-2.5 py-1 rounded-full text-xs border cursor-pointer ${
+                    selIndustries.includes(ind) ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/50" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"
+                  }`}
+                >
+                  {ind}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
             <p className="text-[11px] uppercase tracking-wider text-[#A1A1AA]">Locations</p>
-            <div className="flex flex-wrap gap-1.5">
-              {LOCATION_CHIPS.map((l) => (
+            <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+              {LOCATION_OPTIONS.filter((l) => !prefSearch.trim() || l.toLowerCase().includes(prefSearch.toLowerCase())).map((l) => (
                 <button
                   key={l}
                   type="button"
                   onClick={() => setSelLocs((p) => (p.includes(l) ? p.filter((x) => x !== l) : [...p, l]))}
-                  className={`px-3 py-1 rounded-full text-xs border cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-full text-xs border cursor-pointer ${
                     selLocs.includes(l) ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/50" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"
                   }`}
                 >
@@ -1581,24 +1800,51 @@ export default function IndependentProjectChatWorkspace() {
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
             <div className="flex flex-wrap gap-1">
-              {EXPERIENCE_CHIPS.map((ex) => (
+              {EXPERIENCE_OPTIONS.map((ex) => (
                 <button key={ex.id} type="button" onClick={() => setSelExp(ex.id)} className={`px-2 py-1 rounded border cursor-pointer ${selExp === ex.id ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/45" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"}`}>{ex.label}</button>
               ))}
             </div>
             <div className="flex flex-wrap gap-1">
-              {WORK_MODES.map((m) => (
-                <button key={m} type="button" onClick={() => setSelWorkMode(m)} className={`px-2 py-1 rounded border capitalize cursor-pointer ${selWorkMode === m ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/45" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"}`}>{m}</button>
+              {WORK_MODE_OPTIONS.map((m) => (
+                <button key={m.id} type="button" onClick={() => setSelWorkMode(m.id)} className={`px-2 py-1 rounded border cursor-pointer ${selWorkMode === m.id ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/45" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"}`}>{m.label}</button>
               ))}
             </div>
             <div className="flex flex-wrap gap-1">
-              {JOB_TYPES.map((jt) => (
-                <button key={jt} type="button" onClick={() => setSelJobType(jt)} className={`px-2 py-1 rounded border capitalize cursor-pointer ${selJobType === jt ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/45" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"}`}>{jt}</button>
-              ))}
+              {EMPLOYMENT_TYPE_OPTIONS.map((jt) => {
+                const active = selEmpTypes.some((x) => x.toLowerCase() === jt.id || x.toLowerCase() === jt.label.toLowerCase());
+                return (
+                  <button
+                    key={jt.id}
+                    type="button"
+                    onClick={() => setSelEmpTypes((p) => (active ? p.filter((x) => x.toLowerCase() !== jt.id && x.toLowerCase() !== jt.label.toLowerCase()) : [...p, jt.label]))}
+                    className={`px-2 py-1 rounded border cursor-pointer ${active ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/45" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"}`}
+                  >
+                    {jt.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-[#292929]">
-            <SecondaryButton onClick={() => confirmPreferencesAndSearch(false)} disabled={busyKey === "prefs"}>Save Only</SecondaryButton>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+            <input
+              value={salaryMin}
+              onChange={(e) => setSalaryMin(e.target.value)}
+              placeholder="Min Salary (optional, e.g. 4 LPA)"
+              className="px-3 py-1.5 rounded-lg bg-[#1B1B1B] border border-[#292929] text-[#F5F5F5] placeholder-[#71717A] focus:outline-none"
+            />
+            <input
+              value={salaryMax}
+              onChange={(e) => setSalaryMax(e.target.value)}
+              placeholder="Max Salary (optional, e.g. 12 LPA)"
+              className="px-3 py-1.5 rounded-lg bg-[#1B1B1B] border border-[#292929] text-[#F5F5F5] placeholder-[#71717A] focus:outline-none"
+            />
+          </div>
+
+          <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-[#292929]">
+            <SecondaryButton onClick={() => confirmPreferencesAndSearch(false)} disabled={busyKey === "prefs"}>
+              Save Preferences
+            </SecondaryButton>
             <PrimaryButton onClick={() => confirmPreferencesAndSearch(true)} disabled={busyKey === "prefs" || sending}>
               <Sparkles className="w-3.5 h-3.5" /> Save &amp; Find 20 Jobs
             </PrimaryButton>
@@ -1606,44 +1852,53 @@ export default function IndependentProjectChatWorkspace() {
         </div>
       )}
 
-      {/* TAB CONTENT AREA */}
+      {/* TAB CONTENT AREA — Dashboard always renders immediately without waiting for backend/restoration */}
       <div ref={chatScrollRef} className="flex-1 min-h-0 overflow-y-auto py-4 space-y-5">
-        {loading ? (
-          <div className="py-12 text-center text-xs text-[#A1A1AA]">
-            <Loader2 className="w-4 h-4 animate-spin text-[#E8D27D] mx-auto mb-2" />
-            Loading conversation...
-          </div>
-        ) : restoreError ? (
-          <div className="py-12 text-center space-y-3">
-            <p className="text-xs text-[#E28A8A]">{restoreError}</p>
-            <SecondaryButton onClick={() => loadConversation(convId || undefined)}>
-              <RefreshCw className="w-3.5 h-3.5" /> Retry Restore
-            </SecondaryButton>
-          </div>
-        ) : tab === "chat" ? (
+        {tab === "chat" ? (
           messages.length === 0 && !sending ? (
-            <div className="flex flex-col items-center justify-center py-8 sm:py-12 space-y-6 cp-msg-enter">
-              <div className="text-center space-y-3 max-w-xl">
+            <div className="flex flex-col items-center justify-center py-6 sm:py-10 space-y-6 cp-msg-enter">
+              <div className="text-center space-y-3 max-w-2xl">
                 <div className="flex justify-center">
                   <CareerPilotEmblem size="lg" active={uploading || busyKey === "analyze"} />
                 </div>
                 <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#141414] border border-[#292929] text-[10px] tracking-wider uppercase text-[#E8D27D]">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#86B99A]" />
-                  <span>Master Orchestrator · 6 Agents Ready</span>
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      connSnap.state === "connected" ? "bg-[#86B99A]" : "bg-[#E8D27D] animate-pulse"
+                    }`}
+                  />
+                  <span>
+                    {connSnap.state === "connected"
+                      ? `Master Orchestrator · AI Provider: ${connSnap.aiProviderLabel} (${connSnap.aiStatus === "connected" ? "Connected" : "Disconnected"})`
+                      : "CareerPilot Workspace Ready"}
+                  </span>
                 </div>
                 <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#F5F5F5]">
                   What&apos;s your next career move?
                 </h1>
                 <p className="text-xs sm:text-sm text-[#A1A1AA] leading-relaxed">
-                  Command your personal AI career team. Discover verified India jobs, research company HR &amp; referral contacts, tailor your resume, draft emails, and train for interviews inside one isolated project.
+                  Command your personal AI career team. Discover verified India jobs, research company HR and referral contacts, tailor your resume, draft emails, and train for interviews inside one isolated project.
                 </p>
               </div>
-              <div className="flex flex-wrap justify-center gap-2 max-w-2xl">
+              <div className="flex flex-wrap justify-center gap-2.5 max-w-3xl">
                 {[
-                  { label: "Upload Resume", fn: () => fileRef.current?.click(), icon: Upload },
-                  { label: "Set Preferences", fn: () => setShowPrefCard(true), icon: SlidersHorizontal },
-                  { label: "Find 20 Python Jobs", fn: () => sendCommand("@CareerPilot find 20 Python Developer jobs in India"), icon: Briefcase },
-                  { label: "Find Remote AI/ML Jobs", fn: () => sendCommand("@CareerPilot find 20 AI/ML Engineer remote jobs"), icon: Sparkles },
+                  {
+                    label: "Upload Resume",
+                    badge: resume?.file_name || (accountHasResume ? accountResumeName || "Uploaded" : ""),
+                    fn: () => fileRef.current?.click(),
+                    icon: Upload,
+                  },
+                  {
+                    label: "Set Preferences",
+                    badge:
+                      (preferences?.target_roles?.length || accountPrefs?.target_roles?.length)
+                        ? `${(preferences?.target_roles || accountPrefs?.target_roles).length} roles saved`
+                        : "",
+                    fn: () => setShowPrefCard((v) => !v),
+                    icon: SlidersHorizontal,
+                  },
+                  { label: "Find 20 Python Jobs", fn: () => sendCommand("@CareerPilot Find 20 Python jobs"), icon: Briefcase },
+                  { label: "Find Remote AI/ML Jobs", fn: () => sendCommand("@CareerPilot Find remote AI/ML jobs"), icon: Sparkles },
                   { label: "Analyze Resume", fn: () => sendCommand("@CareerPilot analyze my resume"), icon: FileText },
                   { label: "Inspect AI Team", fn: () => setTab("agents"), icon: Cpu },
                 ].map((q) => {
@@ -1653,10 +1908,15 @@ export default function IndependentProjectChatWorkspace() {
                       key={q.label}
                       type="button"
                       onClick={q.fn}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#141414] hover:bg-[#191919] border border-[#292929] hover:border-[#E8D27D]/45 hover:-translate-y-0.5 text-xs text-[#F5F5F5] transition-all duration-150 active:scale-[0.98] cursor-pointer"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-[#141414] hover:bg-[#191919] border border-[#292929] hover:border-[#E8D27D]/45 hover:-translate-y-0.5 text-xs text-[#F5F5F5] transition-all duration-150 active:scale-[0.98] cursor-pointer"
                     >
                       <Icon className="w-3.5 h-3.5 text-[#E8D27D]" />
                       <span>{q.label}</span>
+                      {q.badge && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-[#121D16] border border-[#86B99A]/35 text-[10px] text-[#86B99A]">
+                          {q.badge}
+                        </span>
+                      )}
                     </button>
                   );
                 })}

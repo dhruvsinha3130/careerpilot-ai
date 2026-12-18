@@ -78,15 +78,25 @@ async function resolveWorkingLocalBase(): Promise<string | null> {
   return null;
 }
 
+export type HealthFailureKind = "none" | "cold_start" | "network" | "auth" | "server";
+
 export async function checkBackendHealth(
   timeoutMs = 28000,
   signal?: AbortSignal
-): Promise<{ ok: boolean; base: string; statusCode?: number; error?: string; detail?: any }> {
+): Promise<{
+  ok: boolean;
+  base: string;
+  statusCode?: number;
+  failureKind?: HealthFailureKind;
+  error?: string;
+  detail?: any;
+}> {
   const base = (await resolveWorkingLocalBase()) || getActiveApiBase();
   if (!base) {
     return {
       ok: false,
       base: "",
+      failureKind: "server",
       error: "NEXT_PUBLIC_API_URL is not configured in production.",
       detail: { detail: "NEXT_PUBLIC_API_URL is not configured in production." },
     };
@@ -102,18 +112,36 @@ export async function checkBackendHealth(
     });
     const detail = await r.json().catch(() => null);
     if (!r.ok && !detail) {
-      return { ok: false, base, statusCode: r.status, error: `HTTP ${r.status}` };
+      const isColdGateway = r.status === 502 || r.status === 503 || r.status === 504;
+      return {
+        ok: false,
+        base,
+        statusCode: r.status,
+        failureKind: isColdGateway ? "cold_start" : r.status === 401 || r.status === 403 ? "auth" : "server",
+        error: isColdGateway ? "Backend service is waking up." : `Backend returned HTTP ${r.status}.`,
+      };
     }
     const connected = Boolean(detail?.status === "ok" || (r.ok && detail?.database_connected !== false));
-    return { ok: connected, base, statusCode: r.status, detail };
+    return {
+      ok: connected,
+      base,
+      statusCode: r.status,
+      failureKind: connected ? "none" : "server",
+      detail,
+      error: connected ? undefined : detail?.detail || "Backend health check reported degraded database status.",
+    };
   } catch (err: any) {
     const isTimeout = err?.name === "AbortError" && !signal?.aborted;
+    const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
     return {
       ok: false,
       base,
+      failureKind: isTimeout ? "cold_start" : isOffline ? "network" : isLocalHostname() ? "network" : "cold_start",
       error: isTimeout
-        ? "Backend wake-up timed out (Render cold start may still be starting)."
-        : "Cannot reach backend server.",
+        ? "Backend is taking longer than usual to wake up on the free plan."
+        : isOffline
+        ? "Your device appears to be offline."
+        : "Cannot reach backend server right now.",
     };
   } finally {
     clearTimeout(t);
@@ -180,6 +208,7 @@ export function clearAuthSession() {
   localStorage.removeItem("cp_refresh_token");
   localStorage.removeItem("cp_token_expires_at");
   localStorage.removeItem("cp_user");
+  localStorage.removeItem("cp_active_conversation_id");
   const sb = getSupabaseBrowserClient();
   if (sb) {
     sb.auth.signOut({ scope: "local" }).catch(() => {});

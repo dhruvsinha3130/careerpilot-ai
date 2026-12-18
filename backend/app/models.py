@@ -58,8 +58,12 @@ class JobPreferencesUpdate(BaseModel):
     preferred_locations: List[str] = Field(default_factory=list)
     experience_level: str = "entry"
     expected_salary: str = ""
+    salary_min: Optional[str] = ""
+    salary_max: Optional[str] = ""
     work_mode: str = "any"
+    work_modes: List[str] = Field(default_factory=list)
     employment_type: str = "full-time"
+    employment_types: List[str] = Field(default_factory=list)
     preferred_industries: List[str] = Field(default_factory=list)
     additional_requirements: str = ""
     conversation_id: Optional[str] = None

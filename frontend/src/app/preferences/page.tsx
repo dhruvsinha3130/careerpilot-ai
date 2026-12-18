@@ -1,28 +1,28 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Loader2,
   Plus,
+  Search,
   SlidersHorizontal,
   X,
 } from "lucide-react";
 import { apiFetch, notifyWorkflowRefresh } from "@/lib/api";
+import {
+  EMPLOYMENT_TYPE_OPTIONS,
+  EXPERIENCE_OPTIONS,
+  INDUSTRY_OPTIONS,
+  LOCATION_OPTIONS,
+  ROLE_CATEGORIES,
+  WORK_MODE_OPTIONS,
+} from "@/lib/preferencesCatalog";
 import { Card, PrimaryButton, SecondaryButton } from "@/components/ui";
-
-const PRESET_ROLES = [
-  "Python Developer",
-  "AI/ML Engineer",
-  "Full Stack Developer",
-  "Data Analyst",
-  "Backend Engineer",
-  "Software Engineer",
-];
-
-const PRESET_LOCATIONS = ["India", "Bangalore", "Hyderabad", "Pune", "Remote"];
 
 export default function JobPreferencesPage() {
   const router = useRouter();
@@ -32,27 +32,32 @@ export default function JobPreferencesPage() {
   const [savedBanner, setSavedBanner] = useState(false);
 
   const [roles, setRoles] = useState<string[]>([]);
+  const [roleQuery, setRoleQuery] = useState("");
   const [roleInput, setRoleInput] = useState("");
 
   const [skills, setSkills] = useState<string[]>([]);
   const [skillInput, setSkillInput] = useState("");
 
   const [locations, setLocations] = useState<string[]>([]);
+  const [locQuery, setLocQuery] = useState("");
   const [locInput, setLocInput] = useState("");
 
   const [industries, setIndustries] = useState<string[]>([]);
+  const [indQuery, setIndQuery] = useState("");
   const [indInput, setIndInput] = useState("");
 
   const [workMode, setWorkMode] = useState("any");
   const [experienceLevel, setExperienceLevel] = useState("entry");
-  const [employmentType, setEmploymentType] = useState("full-time");
+  const [employmentTypes, setEmploymentTypes] = useState<string[]>(["Full-time"]);
+  const [salaryMin, setSalaryMin] = useState("");
+  const [salaryMax, setSalaryMax] = useState("");
   const [expectedSalary, setExpectedSalary] = useState("");
   const [additionalReqs, setAdditionalReqs] = useState("");
 
   useEffect(() => {
     (async () => {
       try {
-        const res = await apiFetch("/api/profile");
+        const res = await apiFetch("/api/profile", { timeoutMs: 25000 });
         const pr = res.preferences || {};
         const prof = res.profile || {};
         setRoles(pr.target_roles || []);
@@ -61,16 +66,32 @@ export default function JobPreferencesPage() {
         setIndustries(pr.preferred_industries || []);
         setWorkMode(pr.work_mode || "any");
         setExperienceLevel(pr.experience_level || "entry");
-        setEmploymentType(pr.employment_type || "full-time");
+        const loadedEmp: string[] = Array.isArray(pr.employment_types) && pr.employment_types.length
+          ? pr.employment_types
+          : pr.employment_type
+          ? [String(pr.employment_type)]
+          : ["Full-time"];
+        setEmploymentTypes(loadedEmp);
+        setSalaryMin(pr.salary_min || "");
+        setSalaryMax(pr.salary_max || "");
         setExpectedSalary(pr.expected_salary || "");
         setAdditionalReqs(pr.additional_requirements || "");
       } catch (err: any) {
-        setError(err.message || "Could not load job preferences.");
+        setError(err?.message || "Could not load saved preferences.");
       } finally {
         setLoading(false);
       }
     })();
   }, []);
+
+  const toggleItem = (item: string, list: string[], setList: (v: string[]) => void) => {
+    const exists = list.some((x) => x.toLowerCase() === item.toLowerCase());
+    if (exists) {
+      setList(list.filter((x) => x.toLowerCase() !== item.toLowerCase()));
+    } else {
+      setList([...list, item]);
+    }
+  };
 
   const addTag = (
     value: string,
@@ -93,21 +114,48 @@ export default function JobPreferencesPage() {
     clearInput();
   };
 
-  const removeTag = (item: string, list: string[], setList: (v: string[]) => void) => {
-    setList(list.filter((x) => x !== item));
-  };
+  const filteredRoleGroups = useMemo(() => {
+    const q = roleQuery.trim().toLowerCase();
+    return ROLE_CATEGORIES.map((grp) => ({
+      category: grp.category,
+      roles: q ? grp.roles.filter((r) => r.toLowerCase().includes(q)) : grp.roles,
+    })).filter((grp) => grp.roles.length > 0);
+  }, [roleQuery]);
+
+  const filteredIndustries = useMemo(() => {
+    const q = indQuery.trim().toLowerCase();
+    return q ? INDUSTRY_OPTIONS.filter((i) => i.toLowerCase().includes(q)) : INDUSTRY_OPTIONS;
+  }, [indQuery]);
+
+  const filteredLocations = useMemo(() => {
+    const q = locQuery.trim().toLowerCase();
+    return q ? LOCATION_OPTIONS.filter((l) => l.toLowerCase().includes(q)) : LOCATION_OPTIONS;
+  }, [locQuery]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const finalRoles = roleInput.trim() ? [...roles, roleInput.trim()] : roles;
-    const finalSkills = skillInput.trim() ? [...skills, skillInput.trim()] : skills;
-    const finalLocations = locInput.trim() ? [...locations, locInput.trim()] : locations;
-    const finalIndustries = indInput.trim() ? [...industries, indInput.trim()] : industries;
+    const finalRoles = roleInput.trim()
+      ? Array.from(new Set([...roles, roleInput.trim()]))
+      : roles;
+    const finalSkills = skillInput.trim()
+      ? Array.from(new Set([...skills, ...skillInput.split(",").map((s) => s.trim()).filter(Boolean)]))
+      : skills;
+    const finalLocations = locInput.trim()
+      ? Array.from(new Set([...locations, locInput.trim()]))
+      : locations;
+    const finalIndustries = indInput.trim()
+      ? Array.from(new Set([...industries, indInput.trim()]))
+      : industries;
 
     if (finalRoles.length === 0) {
-      setError("Please add at least one target job role before continuing.");
+      setError("Please choose or add at least one target job role before saving.");
       return;
     }
+
+    const composedSalary =
+      salaryMin.trim() || salaryMax.trim()
+        ? `${salaryMin.trim() || "Open"} - ${salaryMax.trim() || "Open"}`
+        : expectedSalary.trim();
 
     setSaving(true);
     setError("");
@@ -120,9 +168,13 @@ export default function JobPreferencesPage() {
           skills: finalSkills,
           preferred_locations: finalLocations,
           experience_level: experienceLevel,
-          expected_salary: expectedSalary.trim(),
+          expected_salary: composedSalary,
+          salary_min: salaryMin.trim(),
+          salary_max: salaryMax.trim(),
           work_mode: workMode,
-          employment_type: employmentType,
+          work_modes: workMode === "any" ? [] : [workMode],
+          employment_type: (employmentTypes[0] || "Full-time").toLowerCase(),
+          employment_types: employmentTypes,
           preferred_industries: finalIndustries,
           additional_requirements: additionalReqs.trim(),
         }),
@@ -137,9 +189,8 @@ export default function JobPreferencesPage() {
       setIndInput("");
       setSavedBanner(true);
       notifyWorkflowRefresh();
-      router.push("/profile-analysis");
     } catch (err: any) {
-      setError(err.message || "Failed to save preferences.");
+      setError(err?.message || "Failed to save preferences.");
     } finally {
       setSaving(false);
     }
@@ -147,166 +198,267 @@ export default function JobPreferencesPage() {
 
   if (loading) {
     return (
-      <Card className="p-6 text-sm text-[#A1A1AA]">
-        <Loader2 className="mr-2 inline h-4 w-4 animate-spin" />
-        Loading your saved preferences...
-      </Card>
+      <div className="py-8 max-w-4xl mx-auto">
+        <Card className="p-6 text-sm text-[#A1A1AA]">
+          <Loader2 className="mr-2 inline h-4 w-4 animate-spin text-[#E8D27D]" />
+          Loading your saved job preferences...
+        </Card>
+      </div>
     );
   }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <span className="inline-block rounded-md border border-[#E8D27D]/30 bg-[#28230F] px-2 py-0.5 text-[11px] font-semibold text-[#E8D27D]">
-          Step 2 of 10
-        </span>
-        <h1 className="mt-1 text-2xl font-semibold text-[#F5F5F5]">Set Job Preferences</h1>
-        <p className="mt-1 text-sm text-[#A1A1AA]">
-          Configure your target job roles, skills, locations, and work preferences. Saved directly to Supabase for matching and commands.
-        </p>
+    <div className="py-6 space-y-6 max-w-4xl mx-auto">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <span className="inline-block rounded-md border border-[#E8D27D]/30 bg-[#28230F] px-2 py-0.5 text-[11px] font-semibold text-[#E8D27D]">
+            Smart Career Preferences
+          </span>
+          <h1 className="mt-1.5 text-2xl font-semibold text-[#F5F5F5]">Job Search Preferences</h1>
+          <p className="mt-1 text-xs sm:text-sm text-[#A1A1AA]">
+            Saved directly to your Supabase profile and used automatically to personalize your default search prompt, job filtering, and resume matching.
+          </p>
+        </div>
+        <Link
+          href="/"
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#141414] border border-[#292929] hover:border-[#E8D27D]/45 text-xs text-[#F5F5F5]"
+        >
+          <ArrowLeft className="w-3.5 h-3.5 text-[#E8D27D]" />
+          <span>Back to Dashboard</span>
+        </Link>
       </div>
 
       {error && (
-        <div className="rounded-xl border border-[#E28A8A]/40 bg-[#E28A8A]/10 px-4 py-3 text-sm text-[#E28A8A]">
+        <div className="rounded-xl border border-[#E28A8A]/40 bg-[#261616] px-4 py-3 text-xs sm:text-sm text-[#E28A8A]">
           {error}
         </div>
       )}
 
       {savedBanner && (
-        <div className="flex items-center gap-2 rounded-xl border border-[#86B99A]/40 bg-[#86B99A]/10 px-4 py-3 text-sm text-[#86B99A]">
-          <CheckCircle2 className="h-4 w-4" />
-          <span>Your preferences are saved. Analyze your resume to continue.</span>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#86B99A]/40 bg-[#121D16] px-4 py-3 text-xs sm:text-sm text-[#86B99A]">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <span>Preferences saved! Your dashboard prompt and job searches will now prioritize these filters.</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Link
+              href="/"
+              className="px-3 py-1.5 rounded-lg bg-[#E8D27D] text-[#090909] font-semibold text-xs"
+            >
+              Open AI Dashboard
+            </Link>
+            <button
+              type="button"
+              onClick={() => router.push("/profile-analysis")}
+              className="px-3 py-1.5 rounded-lg bg-[#191919] border border-[#292929] text-[#F5F5F5] text-xs cursor-pointer"
+            >
+              Analyze Resume
+            </button>
+          </div>
         </div>
       )}
 
       <form onSubmit={handleSave} className="space-y-5">
-        <Card className="space-y-5 p-6">
-          {/* Job Roles */}
-          <div>
-            <label className="text-sm font-medium text-[#F5F5F5]">
-              Target Job Roles <span className="text-[#E8D27D]">*</span>
-            </label>
-            <p className="mt-0.5 text-xs text-[#71717A]">
-              Add one or more roles (e.g., Python Developer, AI/ML Engineer, Full Stack Developer, Data Analyst).
-            </p>
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {PRESET_ROLES.map((r) => (
-                <button
+        {/* A. Job Roles / Keywords */}
+        <Card className="space-y-4 p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-[#F5F5F5]">
+                Target Job Roles <span className="text-[#E8D27D]">*</span>
+              </h2>
+              <p className="mt-0.5 text-xs text-[#71717A]">
+                Select multiple roles across Software, AI/ML, and Data &amp; Analytics or add your own keywords.
+              </p>
+            </div>
+            <div className="relative w-full sm:w-64">
+              <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-2.5" />
+              <input
+                value={roleQuery}
+                onChange={(e) => setRoleQuery(e.target.value)}
+                placeholder="Search roles..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#101010] border border-[#292929] text-xs text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {filteredRoleGroups.map((grp) => (
+              <div key={grp.category} className="space-y-1.5">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-[#A1A1AA]">
+                  {grp.category}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {grp.roles.map((r) => {
+                    const active = roles.some((x) => x.toLowerCase() === r.toLowerCase());
+                    return (
+                      <button
+                        key={r}
+                        type="button"
+                        onClick={() => toggleItem(r, roles, setRoles)}
+                        className={`rounded-lg border px-2.5 py-1 text-xs transition-colors cursor-pointer ${
+                          active
+                            ? "border-[#E8D27D]/55 bg-[#28230F] text-[#E8D27D] font-medium"
+                            : "border-[#292929] bg-[#191919] text-[#A1A1AA] hover:border-[#E8D27D]/40 hover:text-[#F5F5F5]"
+                        }`}
+                      >
+                        {active ? "✓ " : "+ "}
+                        {r}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex gap-2">
+            <input
+              value={roleInput}
+              onChange={(e) => setRoleInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addTag(roleInput, roles, setRoles, () => setRoleInput(""));
+                }
+              }}
+              placeholder="Add a custom role (e.g. Django Developer, Robotics Intern)..."
+              className="flex-1 rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-xs sm:text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
+            />
+            <SecondaryButton
+              type="button"
+              onClick={() => addTag(roleInput, roles, setRoles, () => setRoleInput(""))}
+            >
+              <Plus className="h-4 w-4" />
+              <span>Add</span>
+            </SecondaryButton>
+          </div>
+
+          {roles.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[#222222]">
+              {roles.map((r) => (
+                <span
                   key={r}
-                  type="button"
-                  onClick={() => addTag(r, roles, setRoles, () => {})}
-                  className="rounded-lg border border-[#292929] bg-[#191919] px-2.5 py-1 text-xs text-[#A1A1AA] hover:border-[#E8D27D]/50 hover:text-[#E8D27D]"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#E8D27D]/35 bg-[#28230F] px-2.5 py-1 text-xs text-[#E8D27D]"
                 >
-                  + {r}
-                </button>
+                  {r}
+                  <button type="button" onClick={() => toggleItem(r, roles, setRoles)} aria-label={`Remove ${r}`} className="cursor-pointer">
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
               ))}
             </div>
-            <div className="mt-2.5 flex gap-2">
-              <input
-                value={roleInput}
-                onChange={(e) => setRoleInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    addTag(roleInput, roles, setRoles, () => setRoleInput(""));
-                  }
-                }}
-                placeholder="Type a role and press Enter or Add..."
-                className="flex-1 rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
-              />
-              <SecondaryButton
-                type="button"
-                onClick={() => addTag(roleInput, roles, setRoles, () => setRoleInput(""))}
-              >
-                <Plus className="h-4 w-4" />
-                <span>Add</span>
-              </SecondaryButton>
+          )}
+        </Card>
+
+        {/* B. Industry Preferences */}
+        <Card className="space-y-4 p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-[#F5F5F5]">
+                Industry Preferences <span className="text-xs font-normal text-[#71717A]">(Optional)</span>
+              </h2>
+              <p className="mt-0.5 text-xs text-[#71717A]">
+                Select preferred industries to prioritize relevant companies during search and matching.
+              </p>
             </div>
-            {roles.length > 0 && (
-              <div className="mt-2.5 flex flex-wrap gap-2">
-                {roles.map((r) => (
-                  <span
-                    key={r}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#E8D27D]/30 bg-[#28230F] px-2.5 py-1 text-xs text-[#E8D27D]"
-                  >
-                    {r}
-                    <button
-                      type="button"
-                      onClick={() => removeTag(r, roles, setRoles)}
-                      aria-label={`Remove ${r}`}
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
+            <div className="relative w-full sm:w-64">
+              <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-2.5" />
+              <input
+                value={indQuery}
+                onChange={(e) => setIndQuery(e.target.value)}
+                placeholder="Search industries..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#101010] border border-[#292929] text-xs text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
+              />
+            </div>
           </div>
 
-          {/* Skills */}
-          <div>
-            <label className="text-sm font-medium text-[#F5F5F5]">Technical Skills</label>
-            <p className="mt-0.5 text-xs text-[#71717A]">
-              Pre-filled from your uploaded resume where available. You can add or remove skills.
-            </p>
-            <div className="mt-2 flex gap-2">
-              <input
-                value={skillInput}
-                onChange={(e) => setSkillInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    addTag(skillInput, skills, setSkills, () => setSkillInput(""));
-                  }
-                }}
-                placeholder="e.g. Python, FastAPI, SQL, React (comma-separated)"
-                className="flex-1 rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
-              />
-              <SecondaryButton
-                type="button"
-                onClick={() => addTag(skillInput, skills, setSkills, () => setSkillInput(""))}
-              >
-                <Plus className="h-4 w-4" />
-                <span>Add</span>
-              </SecondaryButton>
-            </div>
-            {skills.length > 0 && (
-              <div className="mt-2.5 flex flex-wrap gap-1.5">
-                {skills.map((s) => (
-                  <span
-                    key={s}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#292929] bg-[#191919] px-2.5 py-1 text-xs text-[#F5F5F5]"
-                  >
-                    {s}
-                    <button
-                      type="button"
-                      onClick={() => removeTag(s, skills, setSkills)}
-                      className="text-[#71717A] hover:text-[#E28A8A]"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Preferred Locations */}
-          <div>
-            <label className="text-sm font-medium text-[#F5F5F5]">Preferred Locations</label>
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {PRESET_LOCATIONS.map((l) => (
+          <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto pr-1">
+            {filteredIndustries.map((ind) => {
+              const active = industries.some((x) => x.toLowerCase() === ind.toLowerCase());
+              return (
                 <button
-                  key={l}
+                  key={ind}
                   type="button"
-                  onClick={() => addTag(l, locations, setLocations, () => {})}
-                  className="rounded-lg border border-[#292929] bg-[#191919] px-2.5 py-1 text-xs text-[#A1A1AA] hover:border-[#E8D27D]/50 hover:text-[#E8D27D]"
+                  onClick={() => toggleItem(ind, industries, setIndustries)}
+                  className={`rounded-lg border px-2.5 py-1 text-xs transition-colors cursor-pointer ${
+                    active
+                      ? "border-[#E8D27D]/55 bg-[#28230F] text-[#E8D27D] font-medium"
+                      : "border-[#292929] bg-[#191919] text-[#A1A1AA] hover:border-[#E8D27D]/40 hover:text-[#F5F5F5]"
+                  }`}
                 >
-                  + {l}
+                  {active ? "✓ " : "+ "}
+                  {ind}
                 </button>
-              ))}
+              );
+            })}
+          </div>
+
+          <div className="flex gap-2">
+            <input
+              value={indInput}
+              onChange={(e) => setIndInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addTag(indInput, industries, setIndustries, () => setIndInput(""));
+                }
+              }}
+              placeholder="Add custom industry (e.g. CleanTech, SpaceTech)..."
+              className="flex-1 rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-xs sm:text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
+            />
+            <SecondaryButton
+              type="button"
+              onClick={() => addTag(indInput, industries, setIndustries, () => setIndInput(""))}
+            >
+              <Plus className="h-4 w-4" />
+              <span>Add</span>
+            </SecondaryButton>
+          </div>
+        </Card>
+
+        {/* C. Location & Work Preferences */}
+        <Card className="space-y-5 p-5 sm:p-6">
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-[#F5F5F5]">Preferred Locations</h2>
+                <p className="mt-0.5 text-xs text-[#71717A]">
+                  Select Indian hubs, Pan India, Remote – India, or add any custom city.
+                </p>
+              </div>
+              <div className="relative w-full sm:w-64">
+                <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-2.5" />
+                <input
+                  value={locQuery}
+                  onChange={(e) => setLocQuery(e.target.value)}
+                  placeholder="Search cities..."
+                  className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#101010] border border-[#292929] text-xs text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
+                />
+              </div>
             </div>
-            <div className="mt-2.5 flex gap-2">
+
+            <div className="flex flex-wrap gap-1.5">
+              {filteredLocations.map((l) => {
+                const active = locations.some((x) => x.toLowerCase() === l.toLowerCase());
+                return (
+                  <button
+                    key={l}
+                    type="button"
+                    onClick={() => toggleItem(l, locations, setLocations)}
+                    className={`rounded-lg border px-2.5 py-1 text-xs transition-colors cursor-pointer ${
+                      active
+                        ? "border-[#E8D27D]/55 bg-[#28230F] text-[#E8D27D] font-medium"
+                        : "border-[#292929] bg-[#191919] text-[#A1A1AA] hover:border-[#E8D27D]/40 hover:text-[#F5F5F5]"
+                    }`}
+                  >
+                    {active ? "✓ " : "+ "}
+                    {l}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex gap-2">
               <input
                 value={locInput}
                 onChange={(e) => setLocInput(e.target.value)}
@@ -316,8 +468,8 @@ export default function JobPreferencesPage() {
                     addTag(locInput, locations, setLocations, () => setLocInput(""));
                   }
                 }}
-                placeholder="Add city, country, or Remote..."
-                className="flex-1 rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
+                placeholder="Add custom city or region (e.g. Surat, Bhubaneswar)..."
+                className="flex-1 rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-xs sm:text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
               />
               <SecondaryButton
                 type="button"
@@ -327,153 +479,175 @@ export default function JobPreferencesPage() {
                 <span>Add</span>
               </SecondaryButton>
             </div>
-            {locations.length > 0 && (
-              <div className="mt-2.5 flex flex-wrap gap-1.5">
-                {locations.map((l) => (
-                  <span
-                    key={l}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#292929] bg-[#191919] px-2.5 py-1 text-xs text-[#F5F5F5]"
-                  >
-                    {l}
-                    <button
-                      type="button"
-                      onClick={() => removeTag(l, locations, setLocations)}
-                      className="text-[#71717A] hover:text-[#E28A8A]"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
           </div>
 
-          {/* Dropdowns Grid */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div>
-              <label className="text-xs font-medium text-[#A1A1AA]">Work Mode</label>
-              <select
-                value={workMode}
-                onChange={(e) => setWorkMode(e.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-sm text-[#F5F5F5] focus:border-[#E8D27D] focus:outline-none"
-              >
-                <option value="any">Any (Remote / Hybrid / On-site)</option>
-                <option value="remote">Remote</option>
-                <option value="hybrid">Hybrid</option>
-                <option value="onsite">On-site</option>
-              </select>
+          {/* D. Experience Level */}
+          <div className="space-y-2 pt-2 border-t border-[#222222]">
+            <label className="text-xs font-medium text-[#F5F5F5]">Experience Level</label>
+            <div className="flex flex-wrap gap-1.5">
+              {EXPERIENCE_OPTIONS.map((exp) => {
+                const active = experienceLevel.toLowerCase() === exp.id.toLowerCase() || experienceLevel.toLowerCase() === exp.label.toLowerCase();
+                return (
+                  <button
+                    key={exp.id}
+                    type="button"
+                    onClick={() => setExperienceLevel(exp.id)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs transition-colors cursor-pointer ${
+                      active
+                        ? "border-[#E8D27D]/55 bg-[#28230F] text-[#E8D27D] font-medium"
+                        : "border-[#292929] bg-[#191919] text-[#A1A1AA] hover:text-[#F5F5F5]"
+                    }`}
+                  >
+                    {exp.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* E. Employment Type & Work Arrangement */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-[#222222]">
+            <div className="space-y-2">
+              <label className="text-xs font-medium text-[#F5F5F5]">Employment Type</label>
+              <div className="flex flex-wrap gap-1.5">
+                {EMPLOYMENT_TYPE_OPTIONS.map((emp) => {
+                  const active = employmentTypes.some((x) => x.toLowerCase() === emp.id || x.toLowerCase() === emp.label.toLowerCase());
+                  return (
+                    <button
+                      key={emp.id}
+                      type="button"
+                      onClick={() => toggleItem(emp.label, employmentTypes, setEmploymentTypes)}
+                      className={`rounded-lg border px-2.5 py-1.5 text-xs transition-colors cursor-pointer ${
+                        active
+                          ? "border-[#E8D27D]/55 bg-[#28230F] text-[#E8D27D] font-medium"
+                          : "border-[#292929] bg-[#191919] text-[#A1A1AA] hover:text-[#F5F5F5]"
+                      }`}
+                    >
+                      {active ? "✓ " : ""}
+                      {emp.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
+            <div className="space-y-2">
+              <label className="text-xs font-medium text-[#F5F5F5]">Work Arrangement</label>
+              <div className="flex flex-wrap gap-1.5">
+                {WORK_MODE_OPTIONS.map((wm) => {
+                  const active = workMode.toLowerCase() === wm.id;
+                  return (
+                    <button
+                      key={wm.id}
+                      type="button"
+                      onClick={() => setWorkMode(wm.id)}
+                      className={`rounded-lg border px-2.5 py-1.5 text-xs transition-colors cursor-pointer ${
+                        active
+                          ? "border-[#E8D27D]/55 bg-[#28230F] text-[#E8D27D] font-medium"
+                          : "border-[#292929] bg-[#191919] text-[#A1A1AA] hover:text-[#F5F5F5]"
+                      }`}
+                    >
+                      {wm.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* F. Skills + Optional Min/Max Salary */}
+          <div className="space-y-4 pt-2 border-t border-[#222222]">
             <div>
-              <label className="text-xs font-medium text-[#A1A1AA]">Experience Level</label>
-              <select
-                value={experienceLevel}
-                onChange={(e) => setExperienceLevel(e.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-sm text-[#F5F5F5] focus:border-[#E8D27D] focus:outline-none"
-              >
-                <option value="fresher">Fresher (0-1 yrs)</option>
-                <option value="internship">Internship</option>
-                <option value="entry">Entry Level (0-2 yrs)</option>
-                <option value="mid">Experienced / Mid (2-5 yrs)</option>
-                <option value="senior">Senior (5+ yrs)</option>
-              </select>
+              <label className="text-xs font-medium text-[#F5F5F5]">Technical Skills</label>
+              <div className="mt-1.5 flex gap-2">
+                <input
+                  value={skillInput}
+                  onChange={(e) => setSkillInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addTag(skillInput, skills, setSkills, () => setSkillInput(""));
+                    }
+                  }}
+                  placeholder="e.g. Python, FastAPI, LangChain, SQL, React (comma-separated)"
+                  className="flex-1 rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-xs sm:text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
+                />
+                <SecondaryButton
+                  type="button"
+                  onClick={() => addTag(skillInput, skills, setSkills, () => setSkillInput(""))}
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>Add</span>
+                </SecondaryButton>
+              </div>
+              {skills.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {skills.map((s) => (
+                    <span
+                      key={s}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#292929] bg-[#191919] px-2.5 py-1 text-xs text-[#F5F5F5]"
+                    >
+                      {s}
+                      <button
+                        type="button"
+                        onClick={() => toggleItem(s, skills, setSkills)}
+                        className="text-[#71717A] hover:text-[#E28A8A] cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
 
-            <div>
-              <label className="text-xs font-medium text-[#A1A1AA]">Job Type</label>
-              <select
-                value={employmentType}
-                onChange={(e) => setEmploymentType(e.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-sm text-[#F5F5F5] focus:border-[#E8D27D] focus:outline-none"
-              >
-                <option value="full-time">Full-time</option>
-                <option value="internship">Internship</option>
-                <option value="contract">Contract</option>
-                <option value="part-time">Part-time</option>
-              </select>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-medium text-[#A1A1AA]">
+                  Minimum Salary <span className="text-[#71717A]">(Optional)</span>
+                </label>
+                <input
+                  value={salaryMin}
+                  onChange={(e) => setSalaryMin(e.target.value)}
+                  placeholder="e.g. 4 LPA or ₹35,000/mo"
+                  className="mt-1.5 w-full rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-xs sm:text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-[#A1A1AA]">
+                  Maximum Salary <span className="text-[#71717A]">(Optional)</span>
+                </label>
+                <input
+                  value={salaryMax}
+                  onChange={(e) => setSalaryMax(e.target.value)}
+                  placeholder="e.g. 12 LPA or ₹80,000/mo"
+                  className="mt-1.5 w-full rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-xs sm:text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
+                />
+              </div>
             </div>
 
             <div>
               <label className="text-xs font-medium text-[#A1A1AA]">
-                Expected Salary <span className="text-[#71717A]">(Optional)</span>
+                Additional Requirements <span className="text-[#71717A]">(Optional)</span>
               </label>
-              <input
-                value={expectedSalary}
-                onChange={(e) => setExpectedSalary(e.target.value)}
-                placeholder="e.g. 8-12 LPA or $90k"
-                className="mt-1.5 w-full rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
+              <textarea
+                rows={2}
+                value={additionalReqs}
+                onChange={(e) => setAdditionalReqs(e.target.value)}
+                placeholder="e.g. Immediate joiner, early-stage AI teams, product-first culture..."
+                className="mt-1.5 w-full rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-xs sm:text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
               />
             </div>
-          </div>
-
-          {/* Preferred Industries (Optional) */}
-          <div>
-            <label className="text-xs font-medium text-[#A1A1AA]">
-              Preferred Industries <span className="text-[#71717A]">(Optional)</span>
-            </label>
-            <div className="mt-1.5 flex gap-2">
-              <input
-                value={indInput}
-                onChange={(e) => setIndInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    addTag(indInput, industries, setIndustries, () => setIndInput(""));
-                  }
-                }}
-                placeholder="e.g. FinTech, AI SaaS, Developer Tools, EdTech"
-                className="flex-1 rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
-              />
-              <SecondaryButton
-                type="button"
-                onClick={() => addTag(indInput, industries, setIndustries, () => setIndInput(""))}
-              >
-                <Plus className="h-4 w-4" />
-                <span>Add</span>
-              </SecondaryButton>
-            </div>
-            {industries.length > 0 && (
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                {industries.map((ind) => (
-                  <span
-                    key={ind}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#292929] bg-[#191919] px-2.5 py-1 text-xs text-[#A1A1AA]"
-                  >
-                    {ind}
-                    <button
-                      type="button"
-                      onClick={() => removeTag(ind, industries, setIndustries)}
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Additional Requirements */}
-          <div>
-            <label className="text-xs font-medium text-[#A1A1AA]">
-              Additional Requirements <span className="text-[#71717A]">(Optional)</span>
-            </label>
-            <textarea
-              rows={2}
-              value={additionalReqs}
-              onChange={(e) => setAdditionalReqs(e.target.value)}
-              placeholder="e.g. Prefer product startups, visa sponsorship not needed, open to relocation..."
-              className="mt-1.5 w-full rounded-xl border border-[#292929] bg-[#1B1B1B] px-3 py-2 text-sm text-[#F5F5F5] placeholder-[#71717A] focus:border-[#E8D27D] focus:outline-none"
-            />
           </div>
         </Card>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <SecondaryButton type="button" onClick={() => router.push("/resumes")}>
-            ← Back to Resume Upload
+          <SecondaryButton type="button" onClick={() => router.push("/")}>
+            Back to Dashboard
           </SecondaryButton>
           <PrimaryButton type="submit" disabled={saving}>
-            <SlidersHorizontal className="h-4 w-4" />
-            <span>{saving ? "Saving Preferences..." : "Save Preferences & Continue"}</span>
+            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <SlidersHorizontal className="h-4 w-4" />}
+            <span>{saving ? "Saving Preferences..." : "Save Preferences"}</span>
             <ArrowRight className="h-4 w-4" />
           </PrimaryButton>
         </div>
@@ -481,4 +655,3 @@ export default function JobPreferencesPage() {
     </div>
   );
 }
-

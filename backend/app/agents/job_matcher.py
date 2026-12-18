@@ -3,7 +3,7 @@ import json
 import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
-from ..database import db, utc_now
+from ..database import db, unpack_preferences, utc_now
 from ..services.llm_service import llm_service, LLMNotConfiguredError, LLMQuotaError
 from .job_hunter import (
     analyze_experience_eligibility,
@@ -46,8 +46,8 @@ ROLE_READINESS_CATALOG = {
 WEIGHTS_QUERY_TAG = "__PRIORITY_WEIGHTS__"
 
 
-def get_scoring_weights(user_id: str) -> Dict[str, int]:
-    rows = db.select_all("saved_searches", user_id=user_id)
+def get_scoring_weights(user_id: str, saved_rows: Optional[List[Dict[str, Any]]] = None) -> Dict[str, int]:
+    rows = saved_rows if saved_rows is not None else db.select_all("saved_searches", user_id=user_id)
     row = next((r for r in rows if r.get("query") == WEIGHTS_QUERY_TAG), None)
     w = (row or {}).get("filters") or {}
     out = {k: int(w.get(k) if w.get(k) is not None else v) for k, v in DEFAULT_PRIORITY_WEIGHTS.items()}
@@ -103,12 +103,19 @@ def _categorize_score(score: int) -> str:
     return "Low Match"
 
 
-def evaluate_role_readiness(user_id: str, resume_id: Optional[str] = None) -> List[Dict[str, Any]]:
-    profile = db.select_one("profiles", id=user_id) or {}
-    resume = db.select_one("resumes", id=resume_id, user_id=user_id) if resume_id else None
-    if not resume:
-        res_all = [r for r in db.select_all("resumes", user_id=user_id, order_by="created_at") if r.get("is_original")]
-        resume = res_all[0] if res_all else None
+def evaluate_role_readiness(
+    user_id: str,
+    resume_id: Optional[str] = None,
+    profile_data: Optional[Dict[str, Any]] = None,
+    resume_data: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    profile = profile_data if profile_data is not None else (db.select_one("profiles", id=user_id) or {})
+    resume = resume_data
+    if resume is None:
+        resume = db.select_one("resumes", id=resume_id, user_id=user_id) if resume_id else None
+        if not resume:
+            res_all = [r for r in db.select_all("resumes", user_id=user_id, order_by="created_at") if r.get("is_original")]
+            resume = res_all[0] if res_all else None
 
     sd = (resume or {}).get("structured_data") or {}
     verified_skills = list(dict.fromkeys([*(sd.get("skills") or []), *(profile.get("skills") or [])]))
@@ -304,7 +311,14 @@ def deterministic_match(
     explicit_intl = any(k in " ".join(pref_locs) for k in ("usa", "united states", "uk", "europe", "germany", "canada", "australia", "international"))
     wants_india = (not explicit_intl) and (
         not pref_locs
-        or any(k in " ".join(pref_locs) for k in ("india", "bangalore", "bengaluru", "hyderabad", "pune", "mumbai", "delhi", "ncr", "noida", "gurugram", "gurgaon", "chennai", "jaipur", "ahmedabad", "kolkata", "remote"))
+        or any(
+            k in " ".join(pref_locs)
+            for k in (
+                "india", "pan india", "bangalore", "bengaluru", "hyderabad", "pune", "mumbai",
+                "delhi", "ncr", "noida", "gurugram", "gurgaon", "chennai", "jaipur",
+                "ahmedabad", "kolkata", "patna", "chandigarh", "lucknow", "indore", "kochi", "remote",
+            )
+        )
     )
     india_elig = classify_india_eligibility(job.get("location", ""), title_raw, desc_raw, job.get("source", ""))
     loc_mismatch_fail = bool(wants_india and india_elig["is_international_only"])
@@ -317,9 +331,10 @@ def deterministic_match(
     pref_level = (prefs.get("experience_level") or "entry").lower()
     exp_list = profile.get("experience") or []
     intern_list = profile.get("internship_experience") or []
+    explicit_mid_senior = any(k in pref_level for k in ("2-3", "2–3", "3-5", "3–5", "mid", "senior", "experienced"))
     cand_is_fresher = len(exp_list) == 0 or all("intern" in str(e.get("title", "")).lower() for e in exp_list if isinstance(e, dict))
-    wants_junior = cand_is_fresher or any(
-        k in pref_level for k in ("fresher", "entry", "intern", "0", "1", "graduate", "junior")
+    wants_junior = (not explicit_mid_senior) and (
+        cand_is_fresher or any(k in pref_level for k in ("fresher", "entry", "intern", "0", "1", "graduate", "junior"))
     )
     mandatory_fail = bool(
         wants_junior
@@ -542,7 +557,8 @@ async def score_jobs_for_user(
     resume_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     profile = dict(db.select_one("profiles", id=user_id) or {})
-    prefs = preferences_override if preferences_override is not None else (db.select_one("job_preferences", user_id=user_id) or {})
+    raw_prefs = preferences_override if preferences_override is not None else (db.select_one("job_preferences", user_id=user_id) or {})
+    prefs = unpack_preferences(raw_prefs)
 
     # Resolve the exact uploaded resume for this conversation / user (never fabricate or silently use stale empty profile)
     target_resume = db.select_one("resumes", id=resume_id, user_id=user_id) if resume_id else None
@@ -550,7 +566,7 @@ async def score_jobs_for_user(
         conv = db.get_conversation(user_id, conversation_id)
         if conv:
             if conv.get("preferences") and preferences_override is None:
-                prefs = {**prefs, **conv["preferences"]}
+                prefs = {**prefs, **unpack_preferences(conv["preferences"])}
             rid = conv.get("resume_id") or (conv.get("workflow_state") or {}).get("resume_id")
             if rid:
                 target_resume = db.select_one("resumes", id=rid, user_id=user_id)

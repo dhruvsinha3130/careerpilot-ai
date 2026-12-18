@@ -326,8 +326,12 @@ def _to_hr_radar_view(row: Dict[str, Any]) -> Dict[str, Any]:
     return f
 
 
-def list_hr_radar_posts(user_id: str, conversation_id: Optional[str] = None) -> List[Dict[str, Any]]:
-    rows = db.select_all("saved_searches", user_id=user_id, order_by="created_at")
+def list_hr_radar_posts(
+    user_id: str,
+    conversation_id: Optional[str] = None,
+    saved_rows: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    rows = saved_rows if saved_rows is not None else db.select_all("saved_searches", user_id=user_id, order_by="created_at")
     posts = [_to_hr_radar_view(r) for r in rows if r.get("query") == HR_RADAR_QUERY_TAG]
     if conversation_id:
         posts = [p for p in posts if p.get("conversation_id") == conversation_id]

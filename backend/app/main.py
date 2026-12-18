@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import os
 import secrets
@@ -11,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from .config import settings
-from .database import db, utc_now
+from .database import db, pack_preferences_metadata, unpack_preferences, utc_now
 from .models import (
     AnalyzeReplyRequest,
     AuthRequest,
@@ -349,19 +350,7 @@ async def get_dashboard(user: Dict[str, Any] = Depends(get_current_user)) -> Dic
 
 
 def _unpack_preferences(prefs: Dict[str, Any]) -> Dict[str, Any]:
-    out = dict(prefs or {})
-    add_req = out.get("additional_requirements") or ""
-    industries: List[str] = []
-    clean_lines: List[str] = []
-    for line in add_req.splitlines():
-        if line.startswith("[INDUSTRIES]:"):
-            raw = line[len("[INDUSTRIES]:"):].strip()
-            industries = [x.strip() for x in raw.split(",") if x.strip()]
-        else:
-            clean_lines.append(line)
-    out["preferred_industries"] = industries
-    out["additional_requirements"] = "\n".join(clean_lines).strip()
-    return out
+    return unpack_preferences(prefs)
 
 
 def compute_user_workflow(uid: str) -> Dict[str, Any]:
@@ -627,24 +616,19 @@ async def update_profile(body: ProfileUpdate, user: Dict[str, Any] = Depends(get
 
 @app.put("/api/preferences")
 async def update_preferences(body: JobPreferencesUpdate, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    data = body.model_dump()
-    conv_id = data.pop("conversation_id", None)
-    industries = data.pop("preferred_industries", []) or []
-    add_req = (data.get("additional_requirements") or "").strip()
-    if industries:
-        tag = f"[INDUSTRIES]: {', '.join(industries)}"
-        add_req = f"{add_req}\n{tag}".strip() if add_req else tag
-    data["additional_requirements"] = add_req
+    raw_dump = body.model_dump()
+    conv_id = raw_dump.pop("conversation_id", None)
+    data = pack_preferences_metadata(raw_dump)
     data["user_id"] = user["id"]
     data["updated_at"] = utc_now()
-    saved = _unpack_preferences(db.upsert("job_preferences", data, conflict_cols=["user_id"]))
+    saved = unpack_preferences(db.upsert("job_preferences", data, conflict_cols=["user_id"]))
     if conv_id:
         db.update_conversation(
             user["id"],
             conv_id,
             {
-                "preferences": {**saved, "preferred_industries": industries},
-                "workflow_state": {"preferences": {**saved, "preferred_industries": industries}},
+                "preferences": saved,
+                "workflow_state": {"preferences": saved},
             },
         )
     _log_activity(user["id"], "Workflow", "Saved job preferences", "completed", 100, f"Roles: {', '.join(data.get('target_roles') or [])}")
@@ -958,7 +942,42 @@ def _build_conversation_snapshot(uid: str, conv: Dict[str, Any], msg_limit: int 
     cid = conv["id"]
     wf = {**db.default_workflow_state(), **(conv.get("workflow_state") or {})}
 
-    all_msgs = db.select_all("chat_messages", user_id=uid, order_by="created_at", desc=False)
+    # Fetch independent user tables once (concurrently in Supabase mode) so restoration takes <1s instead of 15+ sequential HTTP hops
+    if db.active_mode == "supabase":
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            f_msgs = pool.submit(db.select_all, "chat_messages", uid, None, "created_at", False)
+            f_res = pool.submit(db.select_all, "resumes", uid, None, "created_at", True)
+            f_jobs = pool.submit(db.select_all, "jobs", uid, None, "match_score", True)
+            f_comps = pool.submit(db.select_all, "companies", uid, None, "researched_at", True)
+            f_contacts = pool.submit(db.select_all, "referral_contacts", uid, None, "created_at", True)
+            f_outreach = pool.submit(db.select_all, "outreach_messages", uid, None, "created_at", True)
+            f_ivs = pool.submit(db.select_all, "interview_sessions", uid, None, "created_at", True)
+            f_searches = pool.submit(db.select_all, "saved_searches", uid, None, "created_at", True)
+            f_prof = pool.submit(db.select_one, "profiles", id=uid)
+            f_us = pool.submit(db.get_user_settings_raw, uid)
+
+            all_msgs = f_msgs.result()
+            resumes_all = f_res.result()
+            all_jobs = f_jobs.result()
+            all_comps = f_comps.result()
+            all_contacts = f_contacts.result()
+            all_outreach = f_outreach.result()
+            all_ivs = f_ivs.result()
+            searches = f_searches.result()
+            profile_row = f_prof.result() or {}
+            user_settings_raw = f_us.result() or {}
+    else:
+        all_msgs = db.select_all("chat_messages", user_id=uid, order_by="created_at", desc=False)
+        resumes_all = db.select_all("resumes", user_id=uid, order_by="created_at")
+        all_jobs = db.select_all("jobs", user_id=uid, order_by="match_score")
+        all_comps = db.select_all("companies", user_id=uid, order_by="researched_at")
+        all_contacts = db.select_all("referral_contacts", user_id=uid, order_by="created_at")
+        all_outreach = db.select_all("outreach_messages", user_id=uid, order_by="created_at")
+        all_ivs = db.select_all("interview_sessions", user_id=uid, order_by="created_at")
+        searches = db.select_all("saved_searches", user_id=uid, order_by="created_at")
+        profile_row = db.select_one("profiles", id=uid) or {}
+        user_settings_raw = db.get_user_settings_raw(uid)
+
     conv_msgs_full = [m for m in all_msgs if isinstance(m.get("metadata"), dict) and m["metadata"].get("conversation_id") == cid]
     total_messages = len(conv_msgs_full)
     if msg_limit > 0 and total_messages > msg_limit + msg_offset:
@@ -972,14 +991,12 @@ def _build_conversation_snapshot(uid: str, conv: Dict[str, Any], msg_limit: int 
         has_more_messages = False
 
     resume_id = conv.get("resume_id") or wf.get("resume_id")
-    resumes_all = db.select_all("resumes", user_id=uid, order_by="created_at")
     conv_resume = next((r for r in resumes_all if r["id"] == resume_id), None)
     if not conv_resume and resume_id == "":
         conv_resume = None
 
     job_id_set = set(wf.get("job_ids") or [])
     short_set = set(wf.get("shortlisted_job_ids") or [])
-    all_jobs = db.select_all("jobs", user_id=uid, order_by="match_score")
     conv_jobs = []
     for j in all_jobs:
         if j["id"] in job_id_set:
@@ -987,13 +1004,11 @@ def _build_conversation_snapshot(uid: str, conv: Dict[str, Any], msg_limit: int 
 
     comp_id_set = set(wf.get("company_ids") or [])
     comp_names = {(j.get("company") or "").lower() for j in conv_jobs if j["id"] in short_set}
-    all_comps = db.select_all("companies", user_id=uid, order_by="researched_at")
     conv_companies = [
         c for c in all_comps if c["id"] in comp_id_set or (c.get("name") or "").lower() in comp_names
     ]
 
     contact_id_set = set(wf.get("contact_ids") or [])
-    all_contacts = db.select_all("referral_contacts", user_id=uid, order_by="created_at")
     conv_contacts = [
         c for c in all_contacts
         if c["id"] in contact_id_set or c.get("job_id") in short_set
@@ -1007,7 +1022,6 @@ def _build_conversation_snapshot(uid: str, conv: Dict[str, Any], msg_limit: int 
     ]
 
     out_id_set = set(wf.get("outreach_ids") or [])
-    all_outreach = db.select_all("outreach_messages", user_id=uid, order_by="created_at")
     jobs_map = {j["id"]: j for j in conv_jobs}
     contacts_map = {c["id"]: c for c in all_contacts}
     resumes_map = {r["id"]: r for r in resumes_all}
@@ -1023,19 +1037,17 @@ def _build_conversation_snapshot(uid: str, conv: Dict[str, Any], msg_limit: int 
             })
 
     iv_id_set = set(wf.get("interview_ids") or [])
-    all_ivs = db.select_all("interview_sessions", user_id=uid, order_by="created_at")
     conv_interviews = [
         iv for iv in all_ivs if iv["id"] in iv_id_set or iv.get("job_id") in job_id_set
     ]
 
-    searches = db.select_all("saved_searches", user_id=uid, order_by="created_at")
     conv_searches = [
         s for s in searches
         if s.get("query") not in ("__CONV__", MONITOR_QUERY_TAG, NOTIF_PREF_QUERY_TAG, "__ALERT_SYNC__", HR_RADAR_QUERY_TAG, WEIGHTS_QUERY_TAG, LINKEDIN_CFG_TAG)
         and isinstance(s.get("filters"), dict)
         and s["filters"].get("conversation_id") == cid
     ]
-    monitors = list_monitor_profiles(uid)
+    monitors = list_monitor_profiles(uid, saved_rows=searches)
     conv_monitor = next((m for m in monitors if m.get("conversation_id") == cid), None)
 
     prefs = conv.get("preferences") or wf.get("preferences") or {}
@@ -1046,11 +1058,17 @@ def _build_conversation_snapshot(uid: str, conv: Dict[str, Any], msg_limit: int 
         j_contacts = [c for c in conv_contacts if c.get("job_id") == j["id"] or (c.get("company") or "").lower() == (j.get("company") or "").lower()]
         j["strategy"] = recommend_job_outreach_strategy(j, j_contacts)
 
-    hr_posts = list_hr_radar_posts(uid, cid)
+    hr_posts = list_hr_radar_posts(uid, cid, saved_rows=searches)
     batch_summary = compute_batch_summary(conv_jobs, conv_contacts, conv_cust_resumes)
-    scoring_weights = get_scoring_weights(uid)
-    role_readiness = evaluate_role_readiness(uid, conv_resume["id"] if conv_resume else None)
-    li_status = get_linkedin_connectivity_status(uid)
+    scoring_weights = get_scoring_weights(uid, saved_rows=searches)
+    fallback_orig = conv_resume or next((r for r in resumes_all if r.get("is_original")), None)
+    role_readiness = evaluate_role_readiness(
+        uid,
+        conv_resume["id"] if conv_resume else None,
+        profile_data=profile_row,
+        resume_data=fallback_orig,
+    )
+    li_status = get_linkedin_connectivity_status(uid, saved_rows=searches, user_settings=user_settings_raw)
     hiring_hr_posts = [p for p in hr_posts if p.get("category") in ("CONFIRMED_OPENING", "ACTIVE_HIRING", "FRESHER_HIRING", "REFERRAL_OPPORTUNITY")]
     relevant_hr_posts = [p for p in hr_posts if int(p.get("relevance_score") or 0) >= 45 and p.get("category") != "IRRELEVANT"]
     fresh_buckets = ("Posted within the last 24 hours", "Posted within the last 3 days", "Posted within the last 7 days")
@@ -1102,10 +1120,16 @@ def _build_conversation_snapshot(uid: str, conv: Dict[str, Any], msg_limit: int 
 @app.get("/api/conversations")
 async def list_conversations_endpoint(
     q: str = "",
+    limit: int = 20,
+    offset: int = 0,
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    convs = db.list_conversations(user["id"], q=q)
-    return {"conversations": convs}
+    safe_limit = max(1, min(100, int(limit or 20)))
+    safe_offset = max(0, int(offset or 0))
+    batch = db.list_conversations(user["id"], q=q, limit=safe_limit + 1, offset=safe_offset)
+    has_more = len(batch) > safe_limit
+    convs = batch[:safe_limit]
+    return {"conversations": convs, "has_more": has_more, "limit": safe_limit, "offset": safe_offset}
 
 
 @app.post("/api/conversations")

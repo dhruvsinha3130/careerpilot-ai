@@ -11,14 +11,14 @@ LINKEDIN_CFG_TAG = "__LINKEDIN_CFG__"
 LINKEDIN_SCOPES = "openid profile email"
 
 
-def _get_row(user_id: str) -> Dict[str, Any]:
-    rows = db.select_all("saved_searches", user_id=user_id)
+def _get_row(user_id: str, saved_rows: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    rows = saved_rows if saved_rows is not None else db.select_all("saved_searches", user_id=user_id)
     row = next((r for r in rows if r.get("query") == LINKEDIN_CFG_TAG), None)
     return row or {}
 
 
-def _get_linkedin_creds(user_id: str) -> Dict[str, str]:
-    f = (_get_row(user_id).get("filters") or {})
+def _get_linkedin_creds(user_id: str, row: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    f = ((row if row is not None else _get_row(user_id)).get("filters") or {})
     return {
         "client_id": (f.get("client_id") or settings.LINKEDIN_CLIENT_ID or "").strip(),
         "client_secret": (f.get("client_secret") or settings.LINKEDIN_CLIENT_SECRET or "").strip(),
@@ -196,16 +196,20 @@ def disconnect_linkedin(user_id: str) -> None:
     db.upsert("saved_searches", {**row, "filters": f})
 
 
-def get_linkedin_connectivity_status(user_id: str) -> Dict[str, Any]:
-    row = _get_row(user_id)
+def get_linkedin_connectivity_status(
+    user_id: str,
+    saved_rows: Optional[List[Dict[str, Any]]] = None,
+    user_settings: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    row = _get_row(user_id, saved_rows=saved_rows)
     f = row.get("filters") or {}
     source_status = row.get("source_status") or {}
-    creds = _get_linkedin_creds(user_id)
+    creds = _get_linkedin_creds(user_id, row=row)
     oauth_configured = bool(creds["client_id"] and creds["client_secret"])
     has_token = bool(f.get("access_token"))
     prof = f.get("profile") or {}
     profile_ok = has_token and bool(prof.get("name") or prof.get("sub"))
-    us = db.get_user_settings_raw(user_id)
+    us = user_settings if user_settings is not None else db.get_user_settings_raw(user_id)
     gmail_ok = bool(us.get("gmail_email"))
     saved_urls = [str(u).strip() for u in (f.get("saved_search_urls") or []) if str(u).strip()]
 

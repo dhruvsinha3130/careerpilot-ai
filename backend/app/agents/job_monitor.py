@@ -131,8 +131,8 @@ def _format_monitor_row(r: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def list_monitor_profiles(user_id: str) -> List[Dict[str, Any]]:
-    rows = db.select_all("saved_searches", user_id=user_id)
+def list_monitor_profiles(user_id: str, saved_rows: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    rows = saved_rows if saved_rows is not None else db.select_all("saved_searches", user_id=user_id)
     monitors = [_format_monitor_row(r) for r in rows if r.get("query") == MONITOR_QUERY_TAG]
     monitors.sort(key=lambda x: x.get("created_at", ""), reverse=True)
     return monitors

@@ -8,7 +8,7 @@ from urllib.parse import quote_plus, urlparse, parse_qs, urlencode, urlunparse
 import httpx
 from bs4 import BeautifulSoup
 
-from ..database import db, utc_now
+from ..database import db, unpack_preferences, utc_now
 from ..services.resume_parser import COMMON_SKILLS
 
 HEADERS = {
@@ -326,8 +326,44 @@ PRIORITY1_INDIA_CITIES = (
 PRIORITY2_INDIA_CITIES = (
     "hyderabad", "pune", "mumbai", "navi mumbai", "thane", "chennai",
     "jaipur", "ahmedabad", "kolkata", "kochi", "chandigarh", "indore",
+    "patna", "lucknow",
     "coimbatore", "trivandrum", "thiruvananthapuram", "bhubaneswar", "nagpur", "surat", "vadodara", "mohali",
 )
+
+INDUSTRY_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "information technology (it)": ("information technology", "it ", "software", "technology", "cloud", "systems", "tech"),
+    "software & saas": ("saas", "software", "cloud", "platform", "b2b", "product"),
+    "artificial intelligence": ("artificial intelligence", "ai", "machine learning", "ml", "llm", "generative", "nlp", "computer vision"),
+    "banking & financial services": ("banking", "financial", "finance", "capital", "wealth"),
+    "finance & fintech": ("fintech", "finance", "payments", "banking", "lending", "upi"),
+    "accounting": ("accounting", "audit", "tax", "bookkeeping", "chartered"),
+    "marketing & digital marketing": ("marketing", "seo", "growth", "brand", "campaign"),
+    "advertising": ("advertising", "adtech", "media", "creative"),
+    "business operations": ("operations", "business operations", "ops", "process"),
+    "operations & supply chain": ("supply chain", "logistics", "operations", "procurement", "warehouse"),
+    "consulting": ("consulting", "advisory", "consultant", "deloitte", "accenture", "pwc"),
+    "e-commerce": ("ecommerce", "e-commerce", "marketplace", "d2c", "retail"),
+    "healthcare & healthtech": ("healthcare", "healthtech", "medical", "clinical", "pharma", "health"),
+    "education & edtech": ("edtech", "education", "learning", "academy", "edutech"),
+    "telecommunications": ("telecom", "telecommunications", "5g", "network"),
+    "manufacturing": ("manufacturing", "industrial", "automotive", "factory"),
+    "retail": ("retail", "store", "commerce", "consumer"),
+    "government & public sector": ("government", "public sector", "psu", "gov"),
+    "startups": ("startup", "early stage", "seed", "series a", "fast-growing"),
+}
+
+
+def _match_industries(text: str, preferred_industries: List[str]) -> List[str]:
+    if not preferred_industries:
+        return []
+    low = (text or "").lower()
+    matched: List[str] = []
+    for ind in preferred_industries:
+        ind_low = ind.lower().strip()
+        kws = INDUSTRY_KEYWORDS.get(ind_low) or (ind_low,)
+        if any(k in low for k in kws):
+            matched.append(ind)
+    return matched
 
 
 def classify_india_eligibility(location: str, title: str = "", description: str = "", source: str = "") -> Dict[str, Any]:
@@ -1382,35 +1418,53 @@ async def run_job_hunter(
     posted_within_days: Optional[int] = None,
 ) -> Dict[str, Any]:
     target_limit = max(1, min(60, int(limit or 20)))
-    prefs = db.select_one("job_preferences", user_id=user_id) or {}
+    prefs = unpack_preferences(db.select_one("job_preferences", user_id=user_id) or {})
     profile = db.select_one("profiles", id=user_id) or {}
     conv = db.get_conversation(user_id, conversation_id) if conversation_id else None
     if conv and conv.get("preferences"):
-        prefs = {**prefs, **conv["preferences"]}
+        prefs = {**prefs, **unpack_preferences(conv["preferences"])}
 
     target_roles_list = [r.strip() for r in (prefs.get("target_roles") or []) if r and r.strip()]
     eff_role = role.strip() or (target_roles_list[0] if target_roles_list else "") or profile.get("headline") or "Python Developer"
     eff_skills = skills or prefs.get("skills") or profile.get("skills") or []
-    eff_location = location.strip() or ", ".join(prefs.get("preferred_locations") or []) or profile.get("location") or "India"
-    eff_exp = experience_level.strip() or prefs.get("experience_level") or "fresher"
+    pref_locs_raw = [str(l).strip() for l in (prefs.get("preferred_locations") or []) if str(l).strip()]
+    eff_location = location.strip() or ", ".join(pref_locs_raw) or profile.get("location") or "India"
+    eff_exp = experience_level.strip() or prefs.get("experience_level") or "entry"
+    pref_industries = [str(i).strip() for i in (prefs.get("preferred_industries") or []) if str(i).strip()]
+    pref_work_modes = [str(m).strip().lower() for m in (prefs.get("work_modes") or []) if str(m).strip()]
+    pref_emp_types = [str(t).strip().lower() for t in (prefs.get("employment_types") or []) if str(t).strip()]
+    eff_work_mode = work_mode.strip() or (pref_work_modes[0] if len(pref_work_modes) == 1 else prefs.get("work_mode") or "any")
+    eff_emp_type = employment_type.strip() or (pref_emp_types[0] if len(pref_emp_types) == 1 else prefs.get("employment_type") or "")
 
     loc_low = eff_location.lower()
     explicit_intl = any(k in loc_low for k in ("usa", "united states", "us only", "uk", "united kingdom", "europe", "germany", "canada", "australia", "international", "global only"))
     wants_india = (not explicit_intl) and (
         "india" in loc_low
+        or "pan india" in loc_low
         or "remote" in loc_low
         or any(c in loc_low for c in (*PRIORITY1_INDIA_CITIES, *PRIORITY2_INDIA_CITIES))
         or not eff_location.strip()
     )
-    wants_remote_explicit = "remote" in loc_low or work_mode.lower() == "remote"
+    wants_remote_explicit = (
+        work_mode.lower() == "remote"
+        or eff_work_mode.lower() == "remote"
+        or ("remote" in loc_low and not any(c in loc_low for c in (*PRIORITY1_INDIA_CITIES, *PRIORITY2_INDIA_CITIES)) and "hybrid" not in loc_low)
+    )
     eff_exp_low = eff_exp.lower()
-    wants_senior = any(k in eff_exp_low for k in ("senior", "5+", "4+", "3+", "lead", "experienced (3"))
-    wants_fresher = (not wants_senior) or any(k in eff_exp_low for k in ("fresher", "entry", "0", "1", "2", "graduate", "trainee", "intern", "junior"))
+    wants_senior = any(k in eff_exp_low for k in ("2–3", "2-3", "3–5", "3-5", "senior", "5+", "4+", "3+", "lead", "experienced"))
+    wants_fresher = (not wants_senior) and (
+        any(k in eff_exp_low for k in ("fresher", "entry", "0", "1", "graduate", "trainee", "intern", "junior"))
+        or not eff_exp_low.strip()
+    )
 
     # Keep search query sharp and role-focused (avoid stuffing generic tokens that blur LinkedIn/Internshala matches)
     query = eff_role.strip()
     search_city = "India"
-    for p1 in ("Bengaluru", "Bangalore", "Noida", "Gurugram", "Gurgaon", "Delhi NCR", "Delhi", "Hyderabad", "Pune", "Mumbai", "Chennai"):
+    for p1 in (
+        "Bengaluru", "Bangalore", "Noida", "Gurugram", "Gurgaon", "Delhi NCR", "Delhi",
+        "Hyderabad", "Pune", "Mumbai", "Chennai", "Jaipur", "Patna", "Kolkata",
+        "Ahmedabad", "Chandigarh", "Lucknow", "Indore", "Kochi",
+    ):
         if p1.lower() in loc_low:
             search_city = p1
             break
@@ -1575,12 +1629,14 @@ async def run_job_hunter(
     rej_loc_by_source: Dict[str, int] = {}
     rej_role_by_source: Dict[str, int] = {}
 
-    def _sort_priority_key(it: Dict[str, Any]) -> Tuple[int, int, int, float]:
+    def _sort_priority_key(it: Dict[str, Any]) -> Tuple[int, int, int, int, float]:
         reg = classify_india_eligibility(it.get("location", ""), it.get("title", ""), it.get("description", ""), it.get("source", ""))
         prio_rank = reg.get("india_priority_rank", 9)
         sim_rank = 1 if it.get("is_similar_role") else 0
+        ind_hits = _match_industries(f"{it.get('company', '')} {it.get('title', '')} {it.get('description', '')}", pref_industries)
+        ind_rank = 0 if (ind_hits or not pref_industries) else 1
         _, hrs = classify_freshness(it.get("posted_date", ""))
-        return (prio_rank, sim_rank, 0 if hrs is not None else 1, hrs if hrs is not None else 999999.0)
+        return (ind_rank, prio_rank, sim_rank, 0 if hrs is not None else 1, hrs if hrs is not None else 999999.0)
 
     raw_jobs.sort(key=_sort_priority_key)
 
@@ -1618,9 +1674,13 @@ async def run_job_hunter(
             continue
 
         w_mode = item.get("work_mode") or _infer_work_mode(desc, loc_val)
-        if work_mode.lower() == "remote" and w_mode.lower() != "remote" and "remote" not in loc_val.lower():
+        if wants_remote_explicit and w_mode.lower() != "remote" and "remote" not in loc_val.lower():
             rej_loc_by_source[src_name] = rej_loc_by_source.get(src_name, 0) + 1
             excluded_jobs.append({"title": title, "company": company, "source": src_name, "reason": f"Work mode mismatch (requested Remote, job is {w_mode})."})
+            continue
+        if eff_emp_type.lower() == "internship" and "intern" not in f"{title} {item.get('employment_type', '')} {desc[:400]}".lower():
+            rej_role_by_source[src_name] = rej_role_by_source.get(src_name, 0) + 1
+            excluded_jobs.append({"title": title, "company": company, "source": src_name, "reason": "Employment type mismatch (requested Internship)."})
             continue
         if posted_within_days and not _is_within_days(item.get("posted_date", ""), posted_within_days):
             excluded_jobs.append({"title": title, "company": company, "source": src_name, "reason": f"Posted older than requested {posted_within_days} day window."})

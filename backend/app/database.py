@@ -15,6 +15,79 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def pack_preferences_metadata(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Packs extended preference fields cleanly into additional_requirements without requiring schema changes."""
+    out = dict(data or {})
+    industries = [str(x).strip() for x in (out.pop("preferred_industries", []) or []) if str(x).strip()]
+    work_modes = [str(x).strip() for x in (out.pop("work_modes", []) or []) if str(x).strip()]
+    employment_types = [str(x).strip() for x in (out.pop("employment_types", []) or []) if str(x).strip()]
+    salary_min = str(out.pop("salary_min", "") or "").strip()
+    salary_max = str(out.pop("salary_max", "") or "").strip()
+
+    if work_modes and (not out.get("work_mode") or out.get("work_mode") == "any"):
+        out["work_mode"] = work_modes[0].lower() if len(work_modes) == 1 else "any"
+    if employment_types and not out.get("employment_type"):
+        out["employment_type"] = employment_types[0].lower()
+    if (salary_min or salary_max) and not out.get("expected_salary"):
+        out["expected_salary"] = f"{salary_min or '?'} - {salary_max or '?'}" if (salary_min and salary_max) else (salary_min or salary_max)
+
+    raw_add = str(out.get("additional_requirements") or "")
+    prefixes = ("[INDUSTRIES]:", "[WORK_MODES]:", "[EMPLOYMENT_TYPES]:", "[SALARY_MIN]:", "[SALARY_MAX]:")
+    clean_lines = [ln for ln in raw_add.splitlines() if ln.strip() and not any(ln.startswith(p) for p in prefixes)]
+
+    if industries:
+        clean_lines.append(f"[INDUSTRIES]: {', '.join(industries)}")
+    if work_modes:
+        clean_lines.append(f"[WORK_MODES]: {', '.join(work_modes)}")
+    if employment_types:
+        clean_lines.append(f"[EMPLOYMENT_TYPES]: {', '.join(employment_types)}")
+    if salary_min:
+        clean_lines.append(f"[SALARY_MIN]: {salary_min}")
+    if salary_max:
+        clean_lines.append(f"[SALARY_MAX]: {salary_max}")
+
+    out["additional_requirements"] = "\n".join(clean_lines).strip()
+    return out
+
+
+def unpack_preferences(prefs: Dict[str, Any]) -> Dict[str, Any]:
+    """Unpacks extended preference metadata consistently across API routes, job hunter, and job matcher."""
+    out = dict(prefs or {})
+    add_req = out.get("additional_requirements") or ""
+    industries: List[str] = []
+    work_modes: List[str] = []
+    employment_types: List[str] = []
+    salary_min = ""
+    salary_max = ""
+    clean_lines: List[str] = []
+    for line in add_req.splitlines():
+        if line.startswith("[INDUSTRIES]:"):
+            industries = [x.strip() for x in line[len("[INDUSTRIES]:"):].split(",") if x.strip()]
+        elif line.startswith("[WORK_MODES]:"):
+            work_modes = [x.strip() for x in line[len("[WORK_MODES]:"):].split(",") if x.strip()]
+        elif line.startswith("[EMPLOYMENT_TYPES]:"):
+            employment_types = [x.strip() for x in line[len("[EMPLOYMENT_TYPES]:"):].split(",") if x.strip()]
+        elif line.startswith("[SALARY_MIN]:"):
+            salary_min = line[len("[SALARY_MIN]:"):].strip()
+        elif line.startswith("[SALARY_MAX]:"):
+            salary_max = line[len("[SALARY_MAX]:"):].strip()
+        else:
+            clean_lines.append(line)
+
+    if not work_modes and out.get("work_mode") and out.get("work_mode") != "any":
+        work_modes = [str(out["work_mode"])]
+    if not employment_types and out.get("employment_type"):
+        employment_types = [str(out["employment_type"])]
+
+    out["preferred_industries"] = industries
+    out["work_modes"] = work_modes
+    out["employment_types"] = employment_types
+    out["salary_min"] = salary_min
+    out["salary_max"] = salary_max
+    out["additional_requirements"] = "\n".join(clean_lines).strip()
+    return out
+
+
 def hash_password(password: str, salt: Optional[str] = None) -> str:
     salt = salt or secrets.token_hex(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120000)
@@ -363,6 +436,8 @@ class DatabaseService:
         filters: Optional[Dict[str, Any]] = None,
         order_by: Optional[str] = None,
         desc: bool = True,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Dict[str, Any]]:
         mode = self._ensure_mode()
         if mode == "supabase":
@@ -376,6 +451,10 @@ class DatabaseService:
                     params[k] = f"eq.{val}"
             if order_by:
                 params["order"] = f"{order_by}.{'desc' if desc else 'asc'}"
+            if limit is not None and limit > 0:
+                params["limit"] = str(limit)
+                if offset > 0:
+                    params["offset"] = str(offset)
             r = self._http.get(
                 f"{settings.SUPABASE_URL}/rest/v1/{table}",
                 headers=self._sb_headers(),
@@ -396,7 +475,10 @@ class DatabaseService:
                 sql_params.append(1 if (k in self.BOOL_FIELDS and isinstance(v, bool)) else v)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         order = f"ORDER BY {order_by} {'DESC' if desc else 'ASC'}" if order_by else ""
-        sql = f"SELECT * FROM {table} {where} {order}"
+        lim_sql = ""
+        if limit is not None and limit > 0:
+            lim_sql = f" LIMIT {int(limit)} OFFSET {max(0, int(offset))}"
+        sql = f"SELECT * FROM {table} {where} {order}{lim_sql}"
         with self._conn() as conn:
             rows = conn.execute(sql, sql_params).fetchall()
         return [self._deserialize_row(dict(r)) for r in rows if r is not None]  # type: ignore
@@ -708,16 +790,37 @@ class DatabaseService:
         )
         return conv_obj
 
-    def list_conversations(self, user_id: str, q: str = "") -> List[Dict[str, Any]]:
+    def list_conversations(
+        self,
+        user_id: str,
+        q: str = "",
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
         if self._has_native_conversations():
-            convs = self.select_all("conversations", user_id=user_id, order_by="updated_at")
-        else:
-            rows = self.select_all("saved_searches", user_id=user_id, filters={"query": "__CONV__"}, order_by="created_at")
-            convs = [dict(r["filters"]) for r in rows if isinstance(r.get("filters"), dict) and r["filters"].get("id")]
-            convs.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
+            if q.strip():
+                convs = self.select_all("conversations", user_id=user_id, order_by="updated_at", desc=True)
+                ql = q.strip().lower()
+                convs = [c for c in convs if ql in (c.get("title") or "").lower()]
+                if limit is not None and limit > 0:
+                    return convs[max(0, offset) : max(0, offset) + limit]
+                return convs
+            return self.select_all(
+                "conversations",
+                user_id=user_id,
+                order_by="updated_at",
+                desc=True,
+                limit=limit,
+                offset=offset,
+            )
+        rows = self.select_all("saved_searches", user_id=user_id, filters={"query": "__CONV__"}, order_by="created_at")
+        convs = [dict(r["filters"]) for r in rows if isinstance(r.get("filters"), dict) and r["filters"].get("id")]
+        convs.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
         if q.strip():
             ql = q.strip().lower()
             convs = [c for c in convs if ql in (c.get("title") or "").lower()]
+        if limit is not None and limit > 0:
+            return convs[max(0, offset) : max(0, offset) + limit]
         return convs
 
     def get_conversation(self, user_id: str, conv_id: str) -> Optional[Dict[str, Any]]:

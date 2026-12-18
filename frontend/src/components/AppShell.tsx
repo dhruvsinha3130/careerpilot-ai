@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -55,6 +55,11 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
 
   const [conversations, setConversations] = useState<any[]>([]);
+  const [hasMoreChats, setHasMoreChats] = useState(false);
+  const [loadingChats, setLoadingChats] = useState(false);
+  const [chatsError, setChatsError] = useState("");
+  const chatsOffsetRef = useRef(0);
+  const chatsInFlightRef = useRef(false);
   const [activeConvId, setActiveConvId] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -64,16 +69,41 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [sidebarError, setSidebarError] = useState("");
   const [conn, setConn] = useState<BackendConnectionSnapshot>(() => getConnectionSnapshot());
 
-  const loadConversations = useCallback(async (q = "") => {
+  const loadConversations = useCallback(async (q = "", append = false) => {
+    if (chatsInFlightRef.current && !append) return [];
+    chatsInFlightRef.current = true;
+    setLoadingChats(true);
+    setChatsError("");
+    const offset = append ? chatsOffsetRef.current : 0;
     try {
-      const res = await apiFetch(`/api/conversations${q ? `?q=${encodeURIComponent(q)}` : ""}`, {
+      const qs = new URLSearchParams({ limit: "20", offset: String(offset) });
+      if (q.trim()) qs.set("q", q.trim());
+      const res = await apiFetch(`/api/conversations?${qs.toString()}`, {
         timeoutMs: 25000,
+        retries: 1,
       });
       const list = res.conversations || [];
-      setConversations(list);
+      setHasMoreChats(Boolean(res.has_more));
+      if (append) {
+        setConversations((prev) => {
+          const seen = new Set(prev.map((p) => p.id));
+          const next = [...prev, ...list.filter((item: any) => !seen.has(item.id))];
+          chatsOffsetRef.current = next.length;
+          return next;
+        });
+      } else {
+        setConversations(list);
+        chatsOffsetRef.current = list.length;
+      }
       return list;
-    } catch {
+    } catch (err: any) {
+      if (err?.status !== 401) {
+        setChatsError("History loading paused — retry when connected.");
+      }
       return [];
+    } finally {
+      chatsInFlightRef.current = false;
+      setLoadingChats(false);
     }
   }, []);
 
@@ -102,7 +132,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     // Proactively refresh expiring tokens without kicking user out on temporary disconnects
     ensureFreshAuthSession().catch(() => {});
 
-    // Automatically verify backend & services upon entering workspace after login/restore
+    // Automatically verify backend & AI provider in background; restore chat list once connected
     initializeBackendConnection().then((snap) => {
       if (snap.state === "connected") {
         loadConversations();
@@ -345,134 +375,193 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               Chat History
             </div>
           )}
-          {!sidebarCollapsed && conversations.length === 0 ? (
+          {!sidebarCollapsed && loadingChats && conversations.length === 0 ? (
+            <p className="px-2 py-3 text-xs text-[#71717A]">Loading recent chats in background...</p>
+          ) : !sidebarCollapsed && chatsError && conversations.length === 0 ? (
+            <div className="px-2 py-3 space-y-1.5 text-xs">
+              <p className="text-[#A1A1AA]">{chatsError}</p>
+              <button
+                type="button"
+                onClick={() => loadConversations(searchQuery)}
+                className="text-[#E8D27D] hover:underline cursor-pointer"
+              >
+                Retry loading history
+              </button>
+            </div>
+          ) : !sidebarCollapsed && conversations.length === 0 ? (
             <p className="px-2 py-3 text-xs text-[#71717A]">
-              No conversations yet. Click New Chat to start your job search project.
+              No conversations yet. Start a search or click New Chat.
             </p>
           ) : (
-            conversations.map((c) => {
-              const isActive = pathname === "/" && activeConvId === c.id;
-              return (
-                <div
-                  key={c.id}
-                  className={`group flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-xs transition-all duration-150 ${isActive
-                    ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30 border-l-2 border-l-[#E8D27D] shadow-[inset_0_1px_0_rgba(240,223,160,0.08)]"
-                    : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919] hover:translate-x-0.5"
-                    }`}
-                >
-                  {sidebarCollapsed ? (
-                    <button
-                      type="button"
-                      onClick={() => handleSelectChat(c.id)}
-                      className="w-full flex justify-center cursor-pointer"
-                      title={c.title}
-                    >
-                      <span className="w-2 h-2 rounded-full bg-[#E8D27D]/70" />
-                    </button>
-                  ) : renamingId === c.id ? (
-                    <div className="flex items-center gap-1 w-full">
-                      <input
-                        value={renameText}
-                        onChange={(e) => setRenameText(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") handleRenameSubmit(c.id);
-                          if (e.key === "Escape") setRenamingId(null);
-                        }}
-                        autoFocus
-                        className="flex-1 min-w-0 px-2 py-0.5 rounded bg-[#141414] border border-[#E8D27D]/40 text-xs text-[#F5F5F5] focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => handleRenameSubmit(c.id)}
-                        className="text-[#86B99A] p-0.5 cursor-pointer"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ) : (
-                    <>
+            <>
+              {conversations.map((c) => {
+                const isActive = pathname === "/" && activeConvId === c.id;
+                return (
+                  <div
+                    key={c.id}
+                    className={`group flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-xs transition-all duration-150 ${isActive
+                      ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30 border-l-2 border-l-[#E8D27D] shadow-[inset_0_1px_0_rgba(240,223,160,0.08)]"
+                      : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919] hover:translate-x-0.5"
+                      }`}
+                  >
+                    {sidebarCollapsed ? (
                       <button
                         type="button"
                         onClick={() => handleSelectChat(c.id)}
-                        className="flex-1 min-w-0 text-left truncate cursor-pointer"
+                        className="w-full flex justify-center cursor-pointer"
                         title={c.title}
                       >
-                        {c.title}
+                        <span className="w-2 h-2 rounded-full bg-[#E8D27D]/70" />
                       </button>
-                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                    ) : renamingId === c.id ? (
+                      <div className="flex items-center gap-1 w-full">
+                        <input
+                          value={renameText}
+                          onChange={(e) => setRenameText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") handleRenameSubmit(c.id);
+                            if (e.key === "Escape") setRenamingId(null);
+                          }}
+                          autoFocus
+                          className="flex-1 min-w-0 px-2 py-0.5 rounded bg-[#141414] border border-[#E8D27D]/40 text-xs text-[#F5F5F5] focus:outline-none"
+                        />
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setRenamingId(c.id);
-                            setRenameText(c.title || "");
-                          }}
-                          title="Rename chat"
-                          className="p-1 text-[#71717A] hover:text-[#E8D27D] cursor-pointer"
+                          onClick={() => handleRenameSubmit(c.id)}
+                          className="text-[#86B99A] p-0.5 cursor-pointer"
                         >
-                          <Edit3 className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setConfirmDeleteId(c.id);
-                          }}
-                          title="Delete chat"
-                          className="p-1 text-[#71717A] hover:text-[#E28A8A] cursor-pointer"
-                        >
-                          <Trash2 className="w-3 h-3" />
+                          <Check className="w-3.5 h-3.5" />
                         </button>
                       </div>
-                    </>
-                  )}
-                </div>
-              );
-            })
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectChat(c.id)}
+                          className="flex-1 min-w-0 text-left truncate cursor-pointer"
+                          title={c.title}
+                        >
+                          {c.title}
+                        </button>
+                        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setRenamingId(c.id);
+                              setRenameText(c.title || "");
+                            }}
+                            title="Rename chat"
+                            className="p-1 text-[#71717A] hover:text-[#E8D27D] cursor-pointer"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmDeleteId(c.id);
+                            }}
+                            title="Delete chat"
+                            className="p-1 text-[#71717A] hover:text-[#E28A8A] cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+              {!sidebarCollapsed && hasMoreChats && (
+                <button
+                  type="button"
+                  disabled={loadingChats}
+                  onClick={() => loadConversations(searchQuery, true)}
+                  className="w-full py-1.5 text-[11px] text-[#E8D27D] hover:underline text-center cursor-pointer disabled:opacity-50"
+                >
+                  {loadingChats ? "Loading older chats..." : "Load older chats"}
+                </button>
+              )}
+            </>
           )}
         </div>
 
-        {/* Bottom: Connection State + Agent Center + Settings + Profile + Logout */}
+        {/* Bottom: Separated Backend & AI Provider Connection Indicators + Agent Center + Settings + Profile + Logout */}
         <div className="p-2.5 border-t border-[#292929] space-y-1 shrink-0">
           {!sidebarCollapsed && (
-            <div className="px-2.5 py-1.5 mb-1 rounded-lg bg-[#141414] border border-[#292929] flex items-center justify-between gap-2 text-[11px]">
-              <div className="flex items-center gap-1.5 min-w-0">
+            <div className="px-2.5 py-2 mb-1 rounded-lg bg-[#141414] border border-[#292929] space-y-1.5 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      conn.state === "connected"
+                        ? "bg-[#86B99A]"
+                        : conn.state === "failed"
+                        ? "bg-[#E28A8A]"
+                        : "bg-[#E8D27D] animate-pulse"
+                    }`}
+                  />
+                  <span className="text-[#A1A1AA]">
+                    Backend:{" "}
+                    <strong
+                      className={
+                        conn.state === "connected"
+                          ? "text-[#86B99A] font-medium"
+                          : conn.state === "failed"
+                          ? "text-[#E28A8A] font-medium"
+                          : "text-[#E8D27D] font-medium"
+                      }
+                    >
+                      {conn.state === "connected"
+                        ? "Connected"
+                        : conn.state === "reconnecting"
+                        ? "Reconnecting"
+                        : conn.state === "failed"
+                        ? conn.failureKind === "cold_start"
+                          ? "Sleeping"
+                          : "Disconnected"
+                        : "Connecting"}
+                    </strong>
+                  </span>
+                </div>
+                {(conn.state === "failed" || conn.state === "reconnecting") && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      initializeBackendConnection({ reconnecting: true, force: true }).then((s) => {
+                        if (s.state === "connected") loadConversations(searchQuery);
+                      })
+                    }
+                    className="inline-flex items-center gap-1 text-[10px] text-[#E8D27D] hover:underline shrink-0 cursor-pointer"
+                    title={conn.error || "Reconnect backend"}
+                  >
+                    <RefreshCw className="w-2.5 h-2.5" />
+                    <span>Reconnect</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#222222]">
+                <span className="text-[#71717A]">
+                  AI Provider: <span className="text-[#F5F5F5]">{conn.aiProviderLabel || "Gemini"}</span>
+                </span>
                 <span
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    conn.state === "connected"
-                      ? "bg-[#86B99A]"
-                      : conn.state === "failed"
-                      ? "bg-[#E28A8A]"
-                      : "bg-[#E8D27D] animate-pulse"
-                  }`}
-                />
-                <span className="truncate text-[#A1A1AA]">
-                  {conn.state === "connected"
-                    ? conn.aiVerified
-                      ? `Connected · ${conn.aiProviderLabel}`
-                      : "Connected · Backend Ready"
-                    : conn.state === "reconnecting"
-                    ? "Reconnecting..."
-                    : conn.state === "failed"
-                    ? "Connection Failed"
-                    : "Connecting..."}
+                  className={
+                    conn.aiStatus === "connected"
+                      ? "text-[#86B99A] font-medium"
+                      : conn.aiStatus === "connecting"
+                      ? "text-[#E8D27D] font-medium"
+                      : "text-[#71717A] font-medium"
+                  }
+                >
+                  {conn.aiStatus === "connected"
+                    ? "Connected"
+                    : conn.aiStatus === "connecting"
+                    ? "Connecting"
+                    : "Disconnected"}
                 </span>
               </div>
-              {conn.state === "failed" && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    initializeBackendConnection({ reconnecting: true, force: true }).then((s) => {
-                      if (s.state === "connected") loadConversations(searchQuery);
-                    })
-                  }
-                  className="inline-flex items-center gap-1 text-[10px] text-[#E8D27D] hover:underline shrink-0 cursor-pointer"
-                  title={conn.error || "Reconnect backend"}
-                >
-                  <RefreshCw className="w-2.5 h-2.5" />
-                  <span>Reconnect</span>
-                </button>
-              )}
             </div>
           )}
 
@@ -519,10 +608,10 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               </div>
               {!sidebarCollapsed && (
                 <div className="min-w-0">
-                  <div className="text-xs font-medium text-[#F5F5F5] truncate">
+                  <div className="text-xs font-medium text-[#F5F5F5] leading-tight">
                     {user?.full_name || "CareerPilot User"}
                   </div>
-                  <div className="text-[11px] text-[#71717A] truncate">
+                  <div className="text-[11px] text-[#71717A] break-all leading-tight mt-0.5">
                     {user?.email || ""}
                   </div>
                 </div>

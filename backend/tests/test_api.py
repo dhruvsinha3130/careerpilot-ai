@@ -996,4 +996,157 @@ def test_auth_resend_cooldown_refresh_and_verify(monkeypatch):
                 )
 
 
+def test_extended_preferences_pagination_and_smart_prompt():
+    import httpx
+    from app.agents.job_hunter import _match_industries
+    from app.agents.job_matcher import deterministic_match
+    from app.agents.orchestrator import _heuristic_parse_command
+    from app.config import settings as app_settings
+
+    # 1. Verify smart default long prompt + short prompt command parsing
+    default_prompt = (
+        "@CareerPilot Find 20 relevant entry-level and fresher-friendly job opportunities in India "
+        "based on my uploaded resume and saved preferences. Prioritize Python Developer, AI/ML Engineer, "
+        "AI Engineer, AI Solution Development, Machine Learning Engineer, and Full Stack Developer roles."
+    )
+    p1 = _heuristic_parse_command(default_prompt)
+    assert p1["intent"] == "find_jobs"
+    assert p1["params"]["count"] == 20
+    assert p1["params"]["role"] == "Python Developer"
+    assert "India" in p1["params"]["location"]
+
+    p2 = _heuristic_parse_command("@CareerPilot Find 30 AI/ML jobs")
+    assert p2["intent"] == "find_jobs"
+    assert p2["params"]["count"] == 30
+    assert "AI/ML" in p2["params"]["role"]
+
+    p3 = _heuristic_parse_command("@CareerPilot Find remote jobs")
+    assert p3["intent"] == "find_jobs"
+    assert p3["params"]["work_mode"] == "remote"
+
+    p4 = _heuristic_parse_command("@CareerPilot Find fresher jobs in India")
+    assert p4["intent"] == "find_jobs"
+    assert p4["params"]["experience_level"] == "fresher"
+
+    # 2. Verify expanded cities, mid-level override, and industry matching helpers
+    assert "Artificial Intelligence" in _match_industries("We build generative AI & LLM systems", ["Artificial Intelligence", "Banking & Financial Services"])
+    mid_match = deterministic_match(
+        {
+            "title": "AI Engineer",
+            "company": "Kochi AI Labs",
+            "location": "Kochi, Kerala, India",
+            "description": "Looking for Python & LLM engineer with 2-3 years experience in Artificial Intelligence.",
+            "required_skills": ["Python", "FastAPI"],
+            "experience_required": "2-3 years",
+            "source": "Greenhouse Career Page",
+        },
+        {"skills": ["Python", "FastAPI"], "education": [{"degree": "B.Tech"}]},
+        {
+            "target_roles": ["AI Engineer"],
+            "preferred_locations": ["Kochi", "Patna"],
+            "experience_level": "2-3 years",
+            "preferred_industries": ["Artificial Intelligence"],
+        },
+    )
+    assert mid_match["match_breakdown"]["stage_a_passed"] is True
+    assert mid_match["match_breakdown"]["mandatory_eligibility_failed"] is False
+
+    # 3. Verify extended preferences save/reload + conversation pagination + user isolation against live DB
+    def _make_user(tag: str):
+        em = f"cp_{tag}_{uuid.uuid4().hex[:7]}@gmail.com"
+        uid = None
+        if app_settings.supabase_configured:
+            adm = httpx.post(
+                f"{app_settings.SUPABASE_URL}/auth/v1/admin/users",
+                headers={
+                    "apikey": app_settings.SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {app_settings.SUPABASE_SERVICE_ROLE_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={"email": em, "password": "Password123!", "email_confirm": True},
+                timeout=12.0,
+            )
+            assert adm.status_code in (200, 201), adm.text
+            uid = adm.json()["id"]
+        else:
+            r_reg = client.post("/api/auth/register", json={"email": em, "password": "Password123!", "full_name": tag})
+            assert r_reg.status_code == 200
+        r_log = client.post("/api/auth/login", json={"email": em, "password": "Password123!"})
+        assert r_log.status_code == 200, r_log.text
+        return uid, {"Authorization": f"Bearer {r_log.json()['access_token']}"}
+
+    uid_a, uid_b = None, None
+    try:
+        uid_a, hdr_a = _make_user("pref_a")
+        uid_b, hdr_b = _make_user("pref_b")
+
+        r_put_a = client.put(
+            "/api/preferences",
+            headers=hdr_a,
+            json={
+                "target_roles": ["AI/ML Engineer", "LLM Engineer"],
+                "skills": ["Python", "PyTorch", "LangChain"],
+                "preferred_locations": ["Bengaluru", "Remote – India", "Patna"],
+                "preferred_industries": ["Artificial Intelligence", "Software & SaaS"],
+                "experience_level": "0-1 years",
+                "work_mode": "hybrid",
+                "work_modes": ["hybrid"],
+                "employment_type": "full-time",
+                "employment_types": ["Full-time", "Contract"],
+                "salary_min": "6 LPA",
+                "salary_max": "12 LPA",
+            },
+        )
+        assert r_put_a.status_code == 200, r_put_a.text
+
+        r_get_a = client.get("/api/profile", headers=hdr_a)
+        assert r_get_a.status_code == 200
+        pr_a = r_get_a.json()["preferences"]
+        assert pr_a["target_roles"] == ["AI/ML Engineer", "LLM Engineer"]
+        assert pr_a["preferred_industries"] == ["Artificial Intelligence", "Software & SaaS"]
+        assert pr_a["employment_types"] == ["Full-time", "Contract"]
+        assert pr_a["salary_min"] == "6 LPA"
+        assert pr_a["salary_max"] == "12 LPA"
+
+        # User B must NOT see User A's preferences or conversations
+        r_get_b = client.get("/api/profile", headers=hdr_b)
+        assert r_get_b.status_code == 200
+        assert (r_get_b.json()["preferences"].get("target_roles") or []) == []
+
+        # Create 3 chats for User A & verify paginated listing + fast snapshot load
+        for idx in range(3):
+            r_c = client.post("/api/conversations", headers=hdr_a, json={"title": f"Search Project {idx + 1}"})
+            assert r_c.status_code == 200
+
+        r_p1 = client.get("/api/conversations?limit=2&offset=0", headers=hdr_a)
+        assert r_p1.status_code == 200
+        assert len(r_p1.json()["conversations"]) == 2
+        assert r_p1.json()["has_more"] is True
+
+        r_p2 = client.get("/api/conversations?limit=2&offset=2", headers=hdr_a)
+        assert r_p2.status_code == 200
+        assert len(r_p2.json()["conversations"]) == 1
+        assert r_p2.json()["has_more"] is False
+
+        cid_0 = r_p1.json()["conversations"][0]["id"]
+        r_snap = client.get(f"/api/conversations/{cid_0}?msg_limit=50&msg_offset=0", headers=hdr_a)
+        assert r_snap.status_code == 200
+        assert r_snap.json()["conversation"]["id"] == cid_0
+
+        r_b_chats = client.get("/api/conversations", headers=hdr_b)
+        assert len(r_b_chats.json()["conversations"]) == 0
+    finally:
+        for uid in [uid_a, uid_b]:
+            if uid and app_settings.supabase_configured:
+                httpx.delete(
+                    f"{app_settings.SUPABASE_URL}/auth/v1/admin/users/{uid}",
+                    headers={
+                        "apikey": app_settings.SUPABASE_SERVICE_ROLE_KEY,
+                        "Authorization": f"Bearer {app_settings.SUPABASE_SERVICE_ROLE_KEY}",
+                    },
+                    timeout=10.0,
+                )
+
+
+
 
