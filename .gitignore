@@ -19,7 +19,9 @@ venv/
 # Next.js / Node
 frontend/node_modules/
 frontend/.next/
+frontend/.next_verify/
 frontend/out/
+frontend/*.tsbuildinfo
 npm-debug.log*
 
 # OS

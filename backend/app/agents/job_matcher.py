@@ -1,16 +1,33 @@
 import json
+import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from ..database import db, utc_now
 from ..services.llm_service import llm_service, LLMNotConfiguredError, LLMQuotaError
-from .job_hunter import analyze_experience_eligibility, classify_application_route_url, classify_freshness
+from .job_hunter import (
+    analyze_experience_eligibility,
+    check_role_eligibility,
+    classify_application_route_url,
+    classify_freshness,
+    classify_india_eligibility,
+)
 
+# Stage B exact scoring weights (total = 100):
+# Core technical skills: 30%, Project relevance: 25%, Role/title relevance: 15%,
+# Experience eligibility: 15%, Education eligibility: 10%, Location/work-mode: 5%.
 DEFAULT_PRIORITY_WEIGHTS = {
     "skills": 30,
-    "eligibility": 25,
-    "freshness": 20,
+    "projects": 25,
     "role": 15,
-    "location": 10,
+    "eligibility": 15,
+    "education": 10,
+    "location": 5,
+}
+
+# Generic developer tools never earn high technical match scores without core stack overlap
+GENERIC_SKILL_TOOLS = {
+    "git", "github", "vs code", "vscode", "jira", "agile", "scrum",
+    "communication", "teamwork", "problem solving", "ms office", "excel",
 }
 
 ROLE_READINESS_CATALOG = {
@@ -32,19 +49,22 @@ def get_scoring_weights(user_id: str) -> Dict[str, int]:
     rows = db.select_all("saved_searches", user_id=user_id)
     row = next((r for r in rows if r.get("query") == WEIGHTS_QUERY_TAG), None)
     w = (row or {}).get("filters") or {}
-    return {
-        "skills": int(w.get("skills") or DEFAULT_PRIORITY_WEIGHTS["skills"]),
-        "eligibility": int(w.get("eligibility") or DEFAULT_PRIORITY_WEIGHTS["eligibility"]),
-        "freshness": int(w.get("freshness") or DEFAULT_PRIORITY_WEIGHTS["freshness"]),
-        "role": int(w.get("role") or DEFAULT_PRIORITY_WEIGHTS["role"]),
-        "location": int(w.get("location") or DEFAULT_PRIORITY_WEIGHTS["location"]),
-    }
+    out = {k: int(w.get(k) if w.get(k) is not None else v) for k, v in DEFAULT_PRIORITY_WEIGHTS.items()}
+    if "freshness" in w and w.get("freshness"):
+        out["freshness"] = int(w["freshness"])
+    return out
 
 
 def save_scoring_weights(user_id: str, weights: Dict[str, int]) -> Dict[str, int]:
     rows = db.select_all("saved_searches", user_id=user_id)
     row = next((r for r in rows if r.get("query") == WEIGHTS_QUERY_TAG), None)
-    clean = {k: max(0, min(60, int(weights.get(k, DEFAULT_PRIORITY_WEIGHTS[k])))) for k in DEFAULT_PRIORITY_WEIGHTS}
+    allowed_keys = [*DEFAULT_PRIORITY_WEIGHTS.keys(), "freshness"]
+    clean: Dict[str, int] = {}
+    for k in allowed_keys:
+        if k in weights:
+            clean[k] = max(0, min(60, int(weights[k])))
+        elif k in DEFAULT_PRIORITY_WEIGHTS:
+            clean[k] = DEFAULT_PRIORITY_WEIGHTS[k]
     db.upsert(
         "saved_searches",
         {
@@ -184,52 +204,173 @@ def compute_batch_summary(
     }
 
 
+def _compute_project_relevance(projects: List[Any], job_skills: List[str], job_text: str) -> Tuple[int, List[str]]:
+    if not projects:
+        return 0, []
+    matched_proj_names: List[str] = []
+    js_low = {s.lower() for s in job_skills if s and s.lower() not in GENERIC_SKILL_TOOLS}
+    best_hits = 0
+    for p in projects:
+        if not isinstance(p, dict):
+            continue
+        pname = (p.get("name") or "").strip()
+        if not pname:
+            continue
+        ptxt = f"{pname} {p.get('description', '')} {' '.join(p.get('tech_stack') or [])} {' '.join(p.get('bullets') or [])}".lower()
+        hits = sum(1 for js in js_low if re.search(r"(?<![a-z0-9])" + re.escape(js) + r"(?![a-z0-9])", ptxt))
+        domain_overlap = sum(
+            1 for kw in ("python", "fastapi", "django", "flask", "react", "node", "sql", "postgresql", "mongodb", "machine learning", "pytorch", "ai", "ml", "docker", "rest api", "backend", "full stack")
+            if kw in ptxt and kw in job_text
+        )
+        if hits > 0 or domain_overlap > 0:
+            matched_proj_names.append(pname[:65])
+            best_hits = max(best_hits, hits + domain_overlap)
+    if not matched_proj_names:
+        return 0, []
+    pct = min(100, 48 + len(matched_proj_names) * 14 + best_hits * 8)
+    return pct, matched_proj_names[:4]
+
+
+def _check_education_fit(education: List[Any], job_text: str) -> Tuple[str, bool]:
+    deg_txt = " ".join(f"{e.get('degree', '')} {e.get('institution', '')}" for e in (education or []) if isinstance(e, dict)).strip()
+    deg_low = deg_txt.lower()
+    # Check strictly unrelated mandatory credentials (CA, MBBS, LLB, PhD-only)
+    if any(k in job_text for k in ("chartered accountant", "ca mandatory", "mbbs", "b.pharm", "llb required")) and not any(k in deg_low for k in ("chartered", "mbbs", "b.pharm", "llb")):
+        return "Mandatory non-CS qualification required", False
+    if "phd required" in job_text or "doctorate mandatory" in job_text:
+        if "phd" not in deg_low and "doctorate" not in deg_low:
+            return "Mandatory PhD requirement exceeds degree", False
+    if not education:
+        return "Education not listed in resume", True
+    cs_terms = ("mca", "computer application", "b.tech", "b.e", "bca", "computer science", "information technology", "bachelor", "master", "m.tech", "b.sc")
+    has_tech_deg = any(t in deg_low for t in cs_terms)
+    jd_wants_cs = any(t in job_text for t in ("b.tech", "b.e", "mca", "bca", "computer science", "bachelor", "master", "engineering graduate", "it graduate", "any graduate"))
+    if has_tech_deg and jd_wants_cs:
+        return f"Eligible ({deg_txt[:70]})", True
+    if has_tech_deg:
+        return f"Technical degree verified ({deg_txt[:70]})", True
+    return f"Education listed ({deg_txt[:70]})", True
+
+
 def deterministic_match(
     job: Dict[str, Any],
     profile: Dict[str, Any],
     prefs: Dict[str, Any],
     weights: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
-    w = weights or DEFAULT_PRIORITY_WEIGHTS
-    total_w = max(1, sum(w.values()))
-    user_skills = {s.lower().strip() for s in (profile.get("skills") or []) + (prefs.get("skills") or []) if s}
-    job_skills = [s for s in (job.get("required_skills") or []) if s]
-    job_text = f"{job.get('title', '')} {job.get('description', '')}".lower()
+    w = {**DEFAULT_PRIORITY_WEIGHTS, **(weights or {})}
+    # Normalize over the 6 core Stage B weights unless freshness weight explicitly passed
+    score_keys = ["skills", "projects", "role", "eligibility", "education", "location"]
+    total_w = max(1, sum(w.get(k, 0) for k in score_keys))
 
-    matching = []
-    missing = []
+    all_user_skills = list(dict.fromkeys([
+        *(profile.get("skills") or []),
+        *(profile.get("programming_languages") or []),
+        *(profile.get("frameworks") or []),
+        *(profile.get("tools") or []),
+        *(profile.get("project_technologies") or []),
+    ]))
+    # Only include verified resume skills (fallback to prefs skills only if resume skills absent)
+    if not all_user_skills:
+        all_user_skills = list(dict.fromkeys(prefs.get("skills") or []))
+    user_skills = {s.lower().strip() for s in all_user_skills if s}
+
+    job_skills = [s for s in (job.get("required_skills") or []) if s]
+    title_raw = (job.get("title") or "").strip()
+    desc_raw = (job.get("description") or "").strip()
+    job_text = f"{title_raw} {desc_raw}".lower()
+
+    matching: List[str] = []
+    missing: List[str] = []
     for js in job_skills:
         if js.lower() in user_skills:
             matching.append(js)
         else:
             missing.append(js)
 
-    for us in profile.get("skills") or []:
-        if us.lower() in job_text and us.lower() not in {m.lower() for m in matching}:
-            matching.append(us)
+    for us in all_user_skills:
+        if us.lower() not in {m.lower() for m in matching}:
+            if re.search(r"(?<![a-z0-9])" + re.escape(us.lower()) + r"(?![a-z0-9])", job_text):
+                matching.append(us)
 
-    # 1. Resume skill match (default 30%)
-    if job_skills:
-        skills_ratio = min(1.0, len(matching) / max(1, len(job_skills)))
-    elif matching:
-        skills_ratio = min(1.0, len(matching) / 4.0)
-    else:
-        skills_ratio = 0.35
-    skills_score = round(skills_ratio * w["skills"])
+    core_matching = [m for m in matching if m.lower() not in GENERIC_SKILL_TOOLS]
+    core_job_skills = [js for js in job_skills if js.lower() not in GENERIC_SKILL_TOOLS]
 
-    # 2. Fresher / experience eligibility (default 25%) + Mandatory Eligibility Gate
-    elig = analyze_experience_eligibility(
-        job.get("title", ""),
-        job.get("description", ""),
-        job.get("experience_required", ""),
+    # ==============================
+    # STAGE A — HARD ELIGIBILITY FILTER
+    # ==============================
+    pref_locs = [l.lower() for l in (prefs.get("preferred_locations") or ["india"]) if l]
+    explicit_intl = any(k in " ".join(pref_locs) for k in ("usa", "united states", "uk", "europe", "germany", "canada", "australia", "international"))
+    wants_india = (not explicit_intl) and (
+        not pref_locs
+        or any(k in " ".join(pref_locs) for k in ("india", "bangalore", "bengaluru", "hyderabad", "pune", "mumbai", "delhi", "ncr", "noida", "gurugram", "gurgaon", "chennai", "jaipur", "ahmedabad", "kolkata", "remote"))
     )
+    india_elig = classify_india_eligibility(job.get("location", ""), title_raw, desc_raw, job.get("source", ""))
+    loc_mismatch_fail = bool(wants_india and india_elig["is_international_only"])
+
+    target_roles = [r for r in (prefs.get("target_roles") or []) if r]
+    role_ok, role_reject_reason = check_role_eligibility(title_raw, desc_raw, target_roles or ["Python Developer", "Software Developer"])
+    role_mismatch_fail = not role_ok
+
+    elig = analyze_experience_eligibility(title_raw, desc_raw, job.get("experience_required", ""))
     pref_level = (prefs.get("experience_level") or "entry").lower()
-    wants_junior = (not any(k in pref_level for k in ("senior", "5+", "4+", "3+"))) or any(
+    exp_list = profile.get("experience") or []
+    intern_list = profile.get("internship_experience") or []
+    cand_is_fresher = len(exp_list) == 0 or all("intern" in str(e.get("title", "")).lower() for e in exp_list if isinstance(e, dict))
+    wants_junior = cand_is_fresher or any(
         k in pref_level for k in ("fresher", "entry", "intern", "0", "1", "graduate", "junior")
     )
-    mandatory_fail = False
-    if wants_junior and (elig.get("eligibility_code") in ("EXPERIENCE_MANDATORY", "NOT_ELIGIBLE") or (elig["min_years_required"] >= 2.5 and not elig["freshers_eligible"])):
-        mandatory_fail = True
+    mandatory_fail = bool(
+        wants_junior
+        and (
+            elig.get("eligibility_code") in ("EXPERIENCE_MANDATORY", "NOT_ELIGIBLE")
+            or (elig["min_years_required"] >= 2.5 and not elig["freshers_eligible"])
+        )
+    )
+
+    edu_status, edu_ok = _check_education_fit(profile.get("education") or [], job_text)
+    mandatory_edu_fail = not edu_ok
+
+    # Prevent generic tools (e.g. Git alone) from passing technical role matching
+    generic_only_match = (len(core_matching) == 0)
+
+    # ==============================
+    # STAGE B — WEIGHTED RELEVANCE SCORING (30 / 25 / 15 / 15 / 10 / 5)
+    # ==============================
+    # 1. Core technical skills (30%)
+    if core_job_skills:
+        skills_ratio = min(1.0, len(core_matching) / max(1, len(core_job_skills)))
+    elif core_matching:
+        skills_ratio = min(1.0, len(core_matching) / 4.0)
+    else:
+        skills_ratio = 0.0
+    skills_pct = round(skills_ratio * 100)
+    if generic_only_match:
+        skills_pct = min(skills_pct, 10 if matching else 0)
+        skills_score = round(w["skills"] * (0.08 if matching else 0.0))
+    else:
+        skills_score = round(skills_ratio * w["skills"])
+
+    # 2. Project relevance (25%)
+    proj_pct, matched_projects = _compute_project_relevance(profile.get("projects") or [], job_skills, job_text)
+    if role_mismatch_fail or generic_only_match:
+        proj_pct = min(proj_pct, 15) if matched_projects else 0
+    proj_score = round((proj_pct / 100.0) * w["projects"])
+
+    # 3. Role / title relevance (15%)
+    title_low = title_raw.lower()
+    t_roles_low = [r.lower() for r in target_roles]
+    if role_mismatch_fail:
+        role_score = 0
+    elif not t_roles_low or any(tr in title_low for tr in t_roles_low):
+        role_score = w["role"] if len(core_matching) >= 1 else round(w["role"] * 0.45)
+    elif any(any(word in title_low for word in tr.split() if len(word) > 2) for tr in t_roles_low):
+        role_score = round(w["role"] * (0.80 if len(core_matching) >= 1 else 0.35))
+    else:
+        role_score = round(w["role"] * 0.25)
+
+    # 4. Experience eligibility (15%)
+    if mandatory_fail:
         elig_score = 0
     elif wants_junior and (elig["freshers_eligible"] or elig["zero_to_one_eligible"]):
         elig_score = w["eligibility"]
@@ -238,102 +379,155 @@ def deterministic_match(
     else:
         elig_score = round(w["eligibility"] * 0.65)
 
-    # 3. Job freshness (default 20%)
-    fresh_bucket, age_hours = classify_freshness(job.get("posted_date", ""))
-    if age_hours is not None and age_hours <= 24:
-        fresh_score = w["freshness"]
-    elif age_hours is not None and age_hours <= 72:
-        fresh_score = round(w["freshness"] * 0.85)
-    elif age_hours is not None and age_hours <= 7 * 24:
-        fresh_score = round(w["freshness"] * 0.70)
-    elif age_hours is not None and age_hours <= 15 * 24:
-        fresh_score = round(w["freshness"] * 0.50)
-    elif age_hours is not None and age_hours <= 30 * 24:
-        fresh_score = round(w["freshness"] * 0.30)
-    elif age_hours is not None:
-        fresh_score = round(w["freshness"] * 0.10)
+    # 5. Education eligibility (10%)
+    if mandatory_edu_fail:
+        edu_score = 0
+    elif "Eligible" in edu_status or "Technical degree verified" in edu_status:
+        edu_score = w["education"]
     else:
-        fresh_score = round(w["freshness"] * 0.40)
+        edu_score = round(w["education"] * 0.75)
 
-    # 4. Role relevance (default 15%)
-    target_roles = [r.lower() for r in (prefs.get("target_roles") or []) if r]
-    title_low = (job.get("title") or "").lower()
-    if not target_roles or any(tr in title_low for tr in target_roles):
-        role_score = w["role"]
-    elif any(any(word in title_low for word in tr.split() if len(word) > 2) for tr in target_roles):
-        role_score = round(w["role"] * 0.75)
-    else:
-        role_score = round(w["role"] * 0.35)
-
-    # 5. Location & work mode (default 10%)
-    pref_locs = [l.lower() for l in (prefs.get("preferred_locations") or []) if l]
+    # 6. Location & work mode preference (5%)
     job_loc = (job.get("location") or "").lower()
     pref_mode = (prefs.get("work_mode") or "any").lower()
     job_mode = (job.get("work_mode") or "").lower()
-    loc_score = round(w["location"] * 0.4)
-    if not pref_locs or any(pl in job_loc for pl in pref_locs) or "remote" in job_loc:
-        loc_score += round(w["location"] * 0.35)
-    if pref_mode in ("any", "") or pref_mode == job_mode:
-        loc_score += round(w["location"] * 0.25)
+    if loc_mismatch_fail:
+        loc_score = 0
+        loc_match_label = f"Outside India ({job.get('location') or 'International'})"
+    else:
+        loc_score = round(w["location"] * 0.6) if india_elig["is_india_job"] else round(w["location"] * 0.35)
+        if any(pl in job_loc for pl in pref_locs) or (india_elig["is_india_job"] and india_elig.get("india_priority_rank", 3) <= 1):
+            loc_score += round(w["location"] * 0.25)
+        elif india_elig["is_remote_open_to_india"]:
+            loc_score += round(w["location"] * 0.2)
+        if pref_mode in ("any", "") or pref_mode == job_mode:
+            loc_score += round(w["location"] * 0.15)
+        loc_score = min(w["location"], loc_score)
+        loc_match_label = india_elig["eligibility_label"]
 
-    raw_total = round(((skills_score + elig_score + fresh_score + role_score + loc_score) / total_w) * 100)
-    if mandatory_fail:
-        raw_total = min(raw_total, 42)
+    fresh_bucket, age_hours = classify_freshness(job.get("posted_date", ""))
+
+    raw_total = round(((skills_score + proj_score + role_score + elig_score + edu_score + loc_score) / total_w) * 100)
+
+    # Enforce strict Stage A caps — failed eligibility/role/country/core-skills can NEVER show 86%
+    if loc_mismatch_fail:
+        raw_total = min(raw_total, 24)
+    if role_mismatch_fail:
+        raw_total = min(raw_total, 22)
+    if mandatory_fail or mandatory_edu_fail:
+        raw_total = min(raw_total, 34)
+    if generic_only_match:
+        raw_total = min(raw_total, 28)
     total = max(5, min(99, raw_total))
 
-    concerns = []
+    why_matches: List[str] = []
+    for cm in core_matching[:5]:
+        why_matches.append(f"{cm} required — found in resume")
+    for mp in matched_projects[:2]:
+        why_matches.append(f"Relevant project ({mp}) — found in resume")
+    if edu_ok and "Technical degree" in edu_status or "Eligible (" in edu_status:
+        why_matches.append(edu_status)
+    if not loc_mismatch_fail:
+        why_matches.append(f"Location eligible ({loc_match_label})")
+
+    missing_requirements: List[str] = []
+    if loc_mismatch_fail:
+        missing_requirements.append(f"Country mismatch — {job.get('location') or 'International'} (not India-eligible)")
+    if role_mismatch_fail:
+        missing_requirements.append(f"Role mismatch — {role_reject_reason}")
     if mandatory_fail:
-        concerns.append(f"MANDATORY ELIGIBILITY FAILURE: Requires {elig['mandatory_experience']} (capped from ranking high).")
+        missing_requirements.append(f"Experience exceeds fresher/entry profile — requires {elig.get('mandatory_experience') or '3+ years'}")
     elif elig.get("preferred_experience"):
-        concerns.append(f"Preferred experience noted ({elig['preferred_experience']}), freshers can still apply.")
-    if missing:
-        concerns.append(f"Missing or unverified skills in resume: {', '.join(missing[:5])}")
+        missing_requirements.append(f"{elig['preferred_experience']} noted — eligibility needs review")
+    if mandatory_edu_fail:
+        missing_requirements.append(edu_status)
+    if generic_only_match:
+        missing_requirements.append("Core programming/framework skills required by role — not matched cleanly")
+    for ms in missing[:6]:
+        missing_requirements.append(f"{ms} — not found in resume")
+
+    concerns = list(missing_requirements)
     if job.get("is_expired"):
         concerns.append("Listing may be expired or closed.")
 
-    eligible = not mandatory_fail
+    eligible = (not mandatory_fail) and (not loc_mismatch_fail) and (not role_mismatch_fail) and (not mandatory_edu_fail)
     cat, priority_tier = _categorize_priority(total, eligible, bool(job.get("is_expired")), fresh_bucket)
+    existing_v2 = ((job.get("match_breakdown") or {}).get("v2_meta")) or {}
+    is_similar_role = bool(existing_v2.get("is_similar_role")) or "[Similar" in desc_raw
+
+    # Exact 4-tier India-First result grouping
+    if is_similar_role or not eligible:
+        india_tier = "D. Similar Opportunities"
+    elif india_elig["is_india_job"] and total >= 70:
+        india_tier = "A. Strong India Matches"
+    elif india_elig["is_india_job"]:
+        india_tier = "B. Other Relevant Indian Jobs"
+    elif india_elig["is_remote_open_to_india"]:
+        india_tier = "C. Remote Jobs Open to India"
+    else:
+        india_tier = "D. Similar Opportunities"
+
     if job.get("is_expired"):
         wf_stage = "EXPIRED"
-    elif mandatory_fail:
+    elif not eligible or generic_only_match:
         wf_stage = "REJECTED"
-    elif total >= 60:
+    elif total >= 65:
         wf_stage = "RECOMMENDED"
     elif total >= 45:
         wf_stage = "NEEDS_REVIEW"
     else:
         wf_stage = "SKIPPED"
 
-    existing_v2 = ((job.get("match_breakdown") or {}).get("v2_meta")) or {}
     v2_meta = {
         **existing_v2,
         "freshness_bucket": fresh_bucket,
         "posted_age_hours": age_hours,
         "eligibility": elig,
         "eligibility_code": elig.get("eligibility_code", "REQUIREMENT_UNKNOWN"),
+        "india_eligibility": india_elig,
+        "india_tier": india_tier,
         "application_route": existing_v2.get("application_route") or classify_application_route_url(job.get("application_url", ""), job.get("source", "")),
         "workflow_stage": wf_stage,
+        "stage_a_passed": eligible and not generic_only_match,
     }
+
+    why_summary_bits = [f"[{priority_tier}] Final {total}%"]
+    if why_matches:
+        why_summary_bits.append("Why matches: " + "; ".join(why_matches[:4]))
+    else:
+        why_summary_bits.append("Why matches: Minimal overlap with resume")
+    if missing_requirements:
+        why_summary_bits.append("Missing: " + "; ".join(missing_requirements[:4]))
 
     return {
         "match_score": total,
         "match_category": cat,
         "match_breakdown": {
             "skills_score": skills_score,
-            "eligibility_score": elig_score,
-            "freshness_score": fresh_score,
+            "projects_score": proj_score,
             "role_score": role_score,
+            "eligibility_score": elig_score,
+            "education_score": edu_score,
             "location_score": loc_score,
             "weights_used": w,
             "priority_tier": priority_tier,
+            "india_tier": india_tier,
+            "stage_a_passed": eligible and not generic_only_match,
             "mandatory_eligibility_failed": mandatory_fail,
+            "location_mismatch_failed": loc_mismatch_fail,
+            "role_mismatch_failed": role_mismatch_fail,
+            "skills_match": {"percentage": skills_pct, "matched": core_matching[:12], "all_matched": matching[:12]},
+            "project_relevance": {"percentage": proj_pct, "matched_projects": matched_projects},
+            "experience_eligibility": {"code": elig.get("eligibility_code"), "eligible": not mandatory_fail, "candidate_fresher": cand_is_fresher, "internship_count": len(intern_list)},
+            "education_eligibility": {"status": edu_status, "eligible": edu_ok},
+            "location_match": {"label": loc_match_label, "eligible": not loc_mismatch_fail},
+            "why_matches": why_matches,
+            "missing_requirements": missing_requirements[:10],
+            "final_match_score": total,
             "v2_meta": v2_meta,
         },
-        "why_suitable": (
-            f"[{priority_tier}] Skills {skills_score}/{w['skills']}, Eligibility {elig_score}/{w['eligibility']}, "
-            f"Freshness {fresh_score}/{w['freshness']} ({fresh_bucket}). Matching: {', '.join(matching[:5]) or 'Role keywords'}."
-        ),
-        "matching_skills": matching[:12],
+        "why_suitable": " | ".join(why_summary_bits),
+        "matching_skills": core_matching[:12] if core_matching else matching[:4],
         "missing_skills": missing[:10],
         "potential_concerns": concerns,
     }
@@ -343,12 +537,56 @@ async def score_jobs_for_user(
     user_id: str,
     job_ids: List[str] = None,
     preferences_override: Dict[str, Any] = None,
+    conversation_id: Optional[str] = None,
+    resume_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    profile = db.select_one("profiles", id=user_id) or {}
+    profile = dict(db.select_one("profiles", id=user_id) or {})
     prefs = preferences_override if preferences_override is not None else (db.select_one("job_preferences", user_id=user_id) or {})
+
+    # Resolve the exact uploaded resume for this conversation / user (never fabricate or silently use stale empty profile)
+    target_resume = db.select_one("resumes", id=resume_id, user_id=user_id) if resume_id else None
+    if not target_resume and conversation_id:
+        conv = db.get_conversation(user_id, conversation_id)
+        if conv:
+            if conv.get("preferences") and preferences_override is None:
+                prefs = {**prefs, **conv["preferences"]}
+            rid = conv.get("resume_id") or (conv.get("workflow_state") or {}).get("resume_id")
+            if rid:
+                target_resume = db.select_one("resumes", id=rid, user_id=user_id)
+    if not target_resume:
+        all_res = db.select_all("resumes", user_id=user_id, order_by="created_at")
+        orig = [r for r in all_res if r.get("is_original")]
+        target_resume = orig[0] if orig else (all_res[0] if all_res else None)
+
+    sd = (target_resume or {}).get("structured_data") or {}
+    has_parsed_resume = bool(
+        target_resume
+        and (
+            sd.get("skills")
+            or sd.get("projects")
+            or sd.get("experience")
+            or sd.get("education")
+            or len((target_resume.get("extracted_text") or "").strip()) >= 80
+        )
+    )
+    if not has_parsed_resume and not (profile.get("skills") or profile.get("projects")):
+        raise ValueError("Your resume has not been uploaded or parsed properly yet. Please upload or re-analyze your PDF/DOCX resume first.")
+
+    if sd:
+        for field in ("skills", "programming_languages", "frameworks", "tools", "project_technologies", "projects", "experience", "internship_experience", "education", "certifications", "summary", "headline", "location"):
+            if sd.get(field):
+                profile[field] = sd[field]
+
     weights = get_scoring_weights(user_id)
     all_jobs = db.select_all("jobs", user_id=user_id)
-    target_jobs = [j for j in all_jobs if not job_ids or j["id"] in job_ids]
+    if job_ids is not None:
+        target_jobs = [j for j in all_jobs if j["id"] in job_ids]
+    elif conversation_id:
+        conv = db.get_conversation(user_id, conversation_id)
+        conv_jids = set(((conv or {}).get("workflow_state") or {}).get("job_ids") or [])
+        target_jobs = [j for j in all_jobs if j["id"] in conv_jids]
+    else:
+        target_jobs = all_jobs
 
     if not target_jobs:
         return []
@@ -357,7 +595,20 @@ async def score_jobs_for_user(
     for j in target_jobs:
         scored_map[j["id"]] = deterministic_match(j, profile, prefs, weights=weights)
 
-    batch = target_jobs[:12]
+    # Only ask LLM to enrich qualitative explanation for jobs that passed Stage A gates,
+    # and never let LLM claim skills not verified in the candidate's actual resume.
+    batch = [j for j in target_jobs if (scored_map[j["id"]]["match_breakdown"] or {}).get("stage_a_passed")][:12]
+    resume_skills_low = {
+        s.lower().strip()
+        for s in [
+            *(profile.get("skills") or []),
+            *(profile.get("programming_languages") or []),
+            *(profile.get("frameworks") or []),
+            *(profile.get("tools") or []),
+            *(profile.get("project_technologies") or []),
+        ]
+        if s
+    }
     compact_profile = {
         "headline": profile.get("headline"),
         "skills": profile.get("skills", [])[:25],
@@ -380,30 +631,33 @@ async def score_jobs_for_user(
         }
         for j in batch
     ]
-    prompt = f"""Evaluate candidate fit qualitatively for these jobs. Never fabricate skills.
+    if batch:
+        prompt = f"""Evaluate candidate fit qualitatively for these jobs. Never fabricate skills.
 CANDIDATE: {json.dumps(compact_profile)}
 JOBS: {json.dumps(compact_jobs)}
 Return JSON with key "matches": [{{ "id": string, "why_suitable": string, "matching_skills": [string], "missing_skills": [string] }}]."""
-    try:
-        res = await llm_service.generate_json(
-            user_id=user_id,
-            prompt=prompt,
-            system_instruction="You are an honest technical recruiter. Be concise and grounded in the candidate's actual resume.",
-            temperature=0.2,
-        )
-        for item in (res["data"].get("matches") or []):
-            jid = item.get("id")
-            if jid not in scored_map:
-                continue
-            tier = scored_map[jid]["match_breakdown"]["priority_tier"]
-            if item.get("why_suitable"):
-                scored_map[jid]["why_suitable"] = f"[{tier}] {item['why_suitable']}"
-            if item.get("matching_skills"):
-                scored_map[jid]["matching_skills"] = item["matching_skills"][:12]
-            if item.get("missing_skills"):
-                scored_map[jid]["missing_skills"] = item["missing_skills"][:10]
-    except (LLMNotConfiguredError, LLMQuotaError, Exception):
-        pass
+        try:
+            res = await llm_service.generate_json(
+                user_id=user_id,
+                prompt=prompt,
+                system_instruction="You are an honest technical recruiter. Be concise and grounded in the candidate's actual resume.",
+                temperature=0.2,
+            )
+            for item in (res["data"].get("matches") or []):
+                jid = item.get("id")
+                if jid not in scored_map:
+                    continue
+                tier = scored_map[jid]["match_breakdown"]["priority_tier"]
+                if item.get("why_suitable"):
+                    scored_map[jid]["why_suitable"] = f"[{tier}] {item['why_suitable']}"
+                if item.get("matching_skills"):
+                    verified_llm_skills = [s for s in item["matching_skills"] if str(s).lower().strip() in resume_skills_low]
+                    if verified_llm_skills:
+                        scored_map[jid]["matching_skills"] = verified_llm_skills[:12]
+                if item.get("missing_skills"):
+                    scored_map[jid]["missing_skills"] = item["missing_skills"][:10]
+        except (LLMNotConfiguredError, LLMQuotaError, Exception):
+            pass
 
     updated_jobs: List[Dict[str, Any]] = []
     for j in target_jobs:

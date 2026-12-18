@@ -49,9 +49,12 @@ async function resolveWorkingLocalBase(): Promise<string | null> {
 export async function checkBackendHealth(): Promise<{ ok: boolean; base: string; detail?: any }> {
   const base = (await resolveWorkingLocalBase()) || getActiveApiBase();
   try {
-    const r = await fetch(`${base}/api/health`);
-    if (!r.ok) return { ok: false, base };
-    const detail = await r.json();
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 5000);
+    const r = await fetch(`${base}/api/health`, { signal: ctrl.signal });
+    clearTimeout(t);
+    const detail = await r.json().catch(() => null);
+    if (!r.ok && !detail) return { ok: false, base };
     return { ok: true, base, detail };
   } catch {
     return { ok: false, base };
@@ -109,7 +112,10 @@ export async function apiFetch<T = any>(
   let res: Response;
   try {
     res = await fetch(`${base}${path}`, { ...options, headers });
-  } catch {
+  } catch (err: any) {
+    if (err?.name === "AbortError" || options.signal?.aborted) {
+      throw err;
+    }
     const fallback = await resolveWorkingLocalBase();
     if (fallback && fallback !== base) {
       base = fallback;

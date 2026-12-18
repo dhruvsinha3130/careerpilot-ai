@@ -405,10 +405,38 @@ def test_full_backend_workflow():
         assert r_src.status_code == 200
         assert any(s["source"] == "Gmail Job Alert Email Agent" for s in r_src.json()["sources"])
 
-        # 13.7 V2/V3 Upgrades: Eligibility Codes, Route Classifier, Mandatory Failure Gate, HR Radar, LinkedIn OAuth Status
-        from app.agents.job_hunter import analyze_experience_eligibility, classify_application_route_url, classify_freshness
+        # 13.7 V2/V3/Quality Upgrades: India Filter, Structured JD, Strict Matcher, Eligibility, Route Classifier
+        from app.agents.job_hunter import (
+            analyze_experience_eligibility,
+            classify_application_route_url,
+            classify_freshness,
+            classify_india_eligibility,
+            extract_structured_jd,
+        )
+        from app.agents.job_matcher import deterministic_match
         assert classify_freshness("Today")[0] == "Posted within the last 24 hours"
         assert classify_freshness("")[0] == "Posting date unavailable"
+        assert classify_india_eligibility("Bengaluru, India")["is_india_job"] is True
+        assert classify_india_eligibility("Remote - Worldwide")["is_remote_open_to_india"] is True
+        assert classify_india_eligibility("Indianapolis, IN, USA")["is_international_only"] is True
+        sjd = extract_structured_jd(
+            "About us: We build APIs.\nResponsibilities:\n- Build FastAPI services\nRequirements:\n- Python, SQL, 0-1 years\nPreferred:\n- Docker",
+            title="Python Developer",
+            company="TechCorp India",
+            location="Bangalore, India",
+            application_url="https://example.com/jobs/1",
+        )
+        assert sjd["full_jd_available"] is True and len(sjd["responsibilities"]) >= 1
+        sjd_short = extract_structured_jd("Python Developer at X.", title="Python Developer", company="X")
+        assert sjd_short["full_jd_available"] is False and "Full job description unavailable" in sjd_short["jd_notice"]
+        # US-only or sales mismatch capped cleanly below 35%
+        m_us = deterministic_match(
+            {"title": "Territory Account Executive", "company": "USCo", "location": "Indianapolis, IN, USA", "required_skills": ["Enterprise Sales", "CRM"], "description": "5+ years B2B sales in Ohio Valley"},
+            {"skills": ["Python", "FastAPI", "SQL"], "projects": [{"name": "API"}], "education": [{"degree": "MCA"}]},
+            {"target_roles": ["Python Developer"], "preferred_locations": ["India"], "experience_level": "fresher"},
+        )
+        assert m_us["match_score"] <= 35 and m_us["match_breakdown"]["location_mismatch_failed"] is True
+        assert "skills_match" in m_us["match_breakdown"] and "education_eligibility" in m_us["match_breakdown"]
         el_ok = analyze_experience_eligibility("Junior Python Developer", "1 year preferred. Freshers can apply with strong SQL.", "0-1 years")
         assert el_ok["freshers_eligible"] is True
         assert el_ok["eligibility_code"] in ("ZERO_EXPERIENCE", "FRESHER_ELIGIBLE", "EXPERIENCE_PREFERRED", "UP_TO_1_YEAR")
@@ -528,3 +556,238 @@ def test_full_backend_workflow():
                 },
                 timeout=10.0,
             )
+
+
+def test_cron_endpoint_security_and_primary_frontend_url():
+    from app.config import settings as app_settings
+
+    # Comma-separated FRONTEND_URL must allow multiple CORS origins while OAuth redirects use primary origin only
+    prev_f = app_settings.FRONTEND_URL
+    prev_cron = app_settings.CRON_SECRET
+    try:
+        app_settings.FRONTEND_URL = "https://careerpilot.vercel.app,http://localhost:3000"
+        assert app_settings.primary_frontend_url == "https://careerpilot.vercel.app"
+        assert "http://localhost:3000" in app_settings.cors_origins
+
+        # Cron endpoint fails closed when secret unset or mismatched
+        app_settings.CRON_SECRET = "test-cron-secret-123"
+        r_bad = client.post("/api/cron/run-monitors", headers={"X-Cron-Secret": "wrong"})
+        assert r_bad.status_code == 403
+
+        r_ok = client.post("/api/cron/run-monitors", headers={"X-Cron-Secret": "test-cron-secret-123"})
+        assert r_ok.status_code == 200
+        assert r_ok.json()["status"] == "ok"
+    finally:
+        app_settings.FRONTEND_URL = prev_f
+        app_settings.CRON_SECRET = prev_cron
+
+
+
+def test_india_first_filtering_and_two_stage_matcher():
+    from app.agents.job_hunter import (
+        _internshala_slug,
+        analyze_experience_eligibility,
+        check_role_eligibility,
+        classify_india_eligibility,
+    )
+    from app.agents.job_matcher import deterministic_match
+    from app.services.resume_parser import heuristic_parse_resume
+
+    # 1. Country / India eligibility hard gates (never treat US-Remote / Homeoffice as India)
+    assert classify_india_eligibility("US-Remote", "Software Engineer", "Work in US", "Greenhouse")["is_international_only"] is True
+    assert classify_india_eligibility("Remote in US", "Python Developer", "United States only", "Remotive")["is_international_only"] is True
+    assert classify_india_eligibility("Homeoffice", "Backend Developer", "Berlin team", "Arbeitnow")["is_international_only"] is True
+    assert classify_india_eligibility("Delhi, MI", "Web Experience Intern", "Michigan", "LinkedIn")["is_international_only"] is True
+    assert classify_india_eligibility("Remote", "Software Engineer", "Must reside in EST timezone", "Lever")["is_international_only"] is True
+    bengaluru = classify_india_eligibility("Bengaluru, Karnataka, India", "Python Developer", "Onsite in Bengaluru", "Naukri")
+    assert bengaluru["is_india_job"] is True and bengaluru["india_priority_rank"] == 0
+    remote_india = classify_india_eligibility("Remote - India", "Backend Developer", "Open to candidates across India", "LinkedIn")
+    assert (remote_india["is_india_job"] or remote_india["is_remote_open_to_india"]) and remote_india["is_international_only"] is False
+    global_remote = classify_india_eligibility("Worldwide", "Backend Developer", "Open to candidates across India", "Remotive")
+    assert global_remote["is_remote_open_to_india"] is True and global_remote["is_international_only"] is False
+
+    # 2. Senior executive & unrelated role checks + clean Internshala slug
+    assert analyze_experience_eligibility("Chief Operating Officer", "Executive leadership", "")["eligibility_code"] in ("NOT_ELIGIBLE", "EXPERIENCE_MANDATORY")
+    assert analyze_experience_eligibility("Fullstack Senior Software Engineer", "Build backend services", "")["eligibility_code"] in ("NOT_ELIGIBLE", "EXPERIENCE_MANDATORY")
+    assert analyze_experience_eligibility("Senior Solutions Architect", "As an Equal Opportunity Employer for internal and international teams, work with Python.", "")["eligibility_code"] == "EXPERIENCE_MANDATORY"
+    assert check_role_eligibility("Business Operations Associate", "Client coordination", ["Python Developer", "Backend Developer"])[0] is False
+    assert check_role_eligibility("Finance Systems Functional SME", "ERP billing", ["Python Developer", "Backend Developer"])[0] is False
+    assert check_role_eligibility("Dot Net Developer", "ASP.NET MVC", ["Python Developer", "Full Stack Developer"])[0] is False
+    assert check_role_eligibility("Python Developer Intern", "Build FastAPI backend", ["Python Developer", "Backend Developer"])[0] is True
+    assert _internshala_slug("Python Developer Java Python") == "python"
+
+    # 3. Two-Stage matching prevents Business Operations (Git-only) & US-Remote from high scores
+    sample_profile = {
+        "skills": ["Python", "JavaScript", "Java", "C++", "React", "Node.js", "Express", "PyTorch", "SQL", "PostgreSQL", "MongoDB", "Git", "REST API"],
+        "projects": [
+            {"name": "DermaVision AI - Skin Lesion Classification", "description": "PyTorch EfficientNet CNN classification", "tech_stack": ["Python", "PyTorch"], "bullets": ["Trained classification model"]},
+            {"name": "ClassGPT - AI-Powered Study Assistant", "description": "RAG study assistant using React, Node.js, Python, REST API", "tech_stack": ["Python", "React", "Node.js", "REST API"], "bullets": ["Built API backend"]},
+        ],
+        "education": [{"degree": "Master of Computer Applications (MCA)", "institution": "Manipal University Jaipur"}],
+        "experience": [],
+        "internship_experience": [],
+    }
+    prefs = {
+        "target_roles": ["Python Developer", "Backend Developer", "Software Developer", "AI/ML Engineer"],
+        "preferred_locations": ["India", "Bengaluru", "Noida", "Gurugram", "Delhi NCR"],
+        "experience_level": "fresher",
+        "work_mode": "any",
+    }
+
+    biz_ops = deterministic_match(
+        {
+            "title": "Business Operations Associate",
+            "company": "OpsCorp",
+            "location": "Bengaluru, India",
+            "description": "Manage operations and coordinate workflows. Git familiarity helpful.",
+            "required_skills": ["Git", "Excel", "Operations"],
+            "experience_required": "Fresher",
+            "source": "LinkedIn",
+        },
+        sample_profile,
+        prefs,
+    )
+    assert biz_ops["match_score"] <= 28
+    assert biz_ops["match_breakdown"]["role_mismatch_failed"] is True
+    assert biz_ops["match_breakdown"]["stage_a_passed"] is False
+
+    us_stripe = deterministic_match(
+        {
+            "title": "Backend Software Engineer",
+            "company": "Stripe",
+            "location": "US-Remote",
+            "description": "Build distributed Python and SQL systems across the US.",
+            "required_skills": ["Python", "SQL", "REST API"],
+            "experience_required": "0-1 years",
+            "source": "Greenhouse",
+        },
+        sample_profile,
+        prefs,
+    )
+    assert us_stripe["match_score"] <= 25
+    assert us_stripe["match_breakdown"]["location_mismatch_failed"] is True
+
+    good_india_py = deterministic_match(
+        {
+            "title": "Python Developer (Fresher)",
+            "company": "Bengaluru Tech",
+            "location": "Bengaluru, Karnataka, India",
+            "description": "Looking for fresher MCA/B.Tech developers skilled in Python, SQL, REST API, and PyTorch.",
+            "required_skills": ["Python", "SQL", "REST API"],
+            "experience_required": "Fresher / 0-1 years",
+            "source": "Internshala",
+        },
+        sample_profile,
+        prefs,
+    )
+    assert good_india_py["match_breakdown"]["stage_a_passed"] is True
+    assert good_india_py["match_score"] >= 70
+    assert any("Python" in w for w in good_india_py["match_breakdown"]["why_matches"])
+
+    # 4. Resume parser must not treat two-column certificate lines as projects
+    two_col_txt = """Deepanshu Kumar
+MCA | Manipal University Jaipur
+TECHNICAL SKILLS
+Python, JavaScript, SQL, React, PyTorch, Git
+PROJECTS
+DermaVision AI – Skin Lesion Classification
+• Built medical image classification model using Python and PyTorch.
+ClassGPT – AI-Powered Study Assistant
+• Built study assistant using React, Node.js, and REST API.
+Machine Learning & Artificial Intelligence
+Generative AI & Prompt Engineering
+Agentic AI
+GitHub
+EDUCATION
+Master of Computer Applications (MCA)
+Manipal University Jaipur
+"""
+    parsed = heuristic_parse_resume(two_col_txt)
+    proj_names = [p["name"] for p in parsed["projects"]]
+    assert any("DermaVision AI" in n for n in proj_names)
+    assert any("ClassGPT" in n for n in proj_names)
+    assert not any("Agentic AI" == n or "GitHub" == n or "Prompt Engineering" in n for n in proj_names)
+    assert any("Agentic AI" in c or "Prompt Engineering" in c for c in parsed["certifications"])
+
+
+def test_jobs_upsert_preserves_id_with_fk_children():
+    import httpx
+    from app.config import settings as app_settings
+    from app.database import db
+
+    email = f"cp_fk_{uuid.uuid4().hex[:8]}@gmail.com"
+    created_supabase_uid = None
+    if app_settings.supabase_configured:
+        adm = httpx.post(
+            f"{app_settings.SUPABASE_URL}/auth/v1/admin/users",
+            headers={
+                "apikey": app_settings.SUPABASE_SERVICE_ROLE_KEY,
+                "Authorization": f"Bearer {app_settings.SUPABASE_SERVICE_ROLE_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={"email": email, "password": "Password123!", "email_confirm": True},
+            timeout=12.0,
+        )
+        assert adm.status_code in (200, 201), adm.text
+        uid = adm.json()["id"]
+        created_supabase_uid = uid
+    else:
+        uid = str(uuid.uuid4())
+        db.upsert("profiles", {"id": uid, "email": email, "full_name": "FK Tester"})
+
+    try:
+        j1 = db.upsert(
+            "jobs",
+            {
+                "user_id": uid,
+                "external_id": "fk_ext_1",
+                "title": "Python Developer",
+                "company": "Acme India",
+                "source": "LinkedIn",
+                "application_url": "https://example.com/jobs/1",
+                "description": "Python and SQL role.",
+            },
+            conflict_cols=["user_id", "external_id"],
+        )
+        orig_job_id = j1["id"]
+
+        # Attach child FK row referencing jobs(id) (previously triggered 409 Conflict on re-upsert)
+        db.upsert(
+            "outreach_messages",
+            {
+                "id": str(uuid.uuid4()),
+                "user_id": uid,
+                "job_id": orig_job_id,
+                "email_subject": "Referral request",
+            },
+        )
+
+        # Re-upsert same (user_id, external_id) with and without a stale id: must succeed & preserve orig_job_id
+        j2 = db.upsert(
+            "jobs",
+            {
+                "id": str(uuid.uuid4()),
+                "user_id": uid,
+                "external_id": "fk_ext_1",
+                "title": "Python Developer (Updated)",
+                "company": "Acme India",
+                "source": "LinkedIn",
+                "application_url": "https://example.com/jobs/1",
+                "description": "Updated description.",
+            },
+            conflict_cols=["user_id", "external_id"],
+        )
+        assert j2["id"] == orig_job_id
+        assert j2["title"] == "Python Developer (Updated)"
+    finally:
+        if created_supabase_uid:
+            httpx.delete(
+                f"{app_settings.SUPABASE_URL}/auth/v1/admin/users/{created_supabase_uid}",
+                headers={
+                    "apikey": app_settings.SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {app_settings.SUPABASE_SERVICE_ROLE_KEY}",
+                },
+                timeout=10.0,
+            )
+
+

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import {
   ArrowUp,
   Award,
@@ -13,6 +14,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Cpu,
   Download,
   Edit3,
   ExternalLink,
@@ -47,6 +49,12 @@ import {
 } from "@/lib/api";
 import { ACTIVE_CONV_KEY, dispatchActiveConversation } from "@/components/AppShell";
 import { PrimaryButton, SecondaryButton, SimpleMarkdown, StatusPill } from "@/components/ui";
+import CareerPilotEmblem from "@/components/CareerPilotEmblem";
+import MatchScoreRing from "@/components/MatchScoreRing";
+
+const AgentConstellation = dynamic(() => import("@/components/AgentConstellation"), {
+  ssr: false,
+});
 
 const ROLE_CHIPS = ["Python Developer", "AI/ML Engineer", "Full Stack Developer", "Data Analyst", "Software Developer"];
 const EXPERIENCE_CHIPS = [
@@ -76,6 +84,7 @@ const TRACKER_STAGES = [
 
 type WorkspaceTab =
   | "chat"
+  | "agents"
   | "resume"
   | "jobs"
   | "hr_radar"
@@ -111,10 +120,17 @@ export default function IndependentProjectChatWorkspace() {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const cancelUploadRef = useRef<(() => void) | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const loadedConvIdRef = useRef<string>("");
+  const abortCtrlRef = useRef<AbortController | null>(null);
 
   const [convId, setConvId] = useState<string>("");
   const [conversation, setConversation] = useState<any>(null);
   const [messages, setMessages] = useState<any[]>([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [activeAgentLabel, setActiveAgentLabel] = useState("CareerPilot Orchestrator");
+  const [lastFailedCmd, setLastFailedCmd] = useState<string>("");
   const [resume, setResume] = useState<any>(null);
   const [preferences, setPreferences] = useState<any>({});
   const [analysis, setAnalysis] = useState<any>(null);
@@ -125,6 +141,8 @@ export default function IndependentProjectChatWorkspace() {
   const [outreachList, setOutreachList] = useState<any[]>([]);
   const [interviews, setInterviews] = useState<any[]>([]);
   const [sourceStatuses, setSourceStatuses] = useState<any[]>([]);
+  const [agentTelemetry, setAgentTelemetry] = useState<any>(null);
+  const [loadingAgents, setLoadingAgents] = useState(false);
 
   const [tab, setTab] = useState<WorkspaceTab>("chat");
   const [loading, setLoading] = useState(true);
@@ -198,8 +216,11 @@ export default function IndependentProjectChatWorkspace() {
   const [mockAnswer, setMockAnswer] = useState("");
 
   const resetEmptyState = useCallback(() => {
+    loadedConvIdRef.current = "";
     setConversation(null);
     setMessages([]);
+    setHasMoreMessages(false);
+    setLastFailedCmd("");
     setResume(null);
     setPreferences({});
     setAnalysis(null);
@@ -227,8 +248,10 @@ export default function IndependentProjectChatWorkspace() {
 
   const applySnapshot = useCallback((snap: any) => {
     const c = snap?.conversation || null;
+    if (c?.id) loadedConvIdRef.current = c.id;
     setConversation(c);
     setMessages(snap?.messages || []);
+    setHasMoreMessages(Boolean(snap?.has_more_messages));
     setResume(snap?.resume || null);
     const pr = snap?.preferences || {};
     setPreferences(pr);
@@ -273,6 +296,10 @@ export default function IndependentProjectChatWorkspace() {
 
   const loadConversation = useCallback(async (targetId?: string, silent = false) => {
     const seq = ++requestSeqRef.current;
+    abortCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    abortCtrlRef.current = ctrl;
+
     if (!silent) {
       setLoading(true);
       setRestoreError("");
@@ -281,7 +308,7 @@ export default function IndependentProjectChatWorkspace() {
     try {
       let idToLoad = targetId ?? (typeof window !== "undefined" ? localStorage.getItem(ACTIVE_CONV_KEY) || "" : "");
       if (!idToLoad) {
-        const listRes = await apiFetch("/api/conversations");
+        const listRes = await apiFetch("/api/conversations", { signal: ctrl.signal });
         if (seq !== requestSeqRef.current) return;
         const existing = listRes.conversations || [];
         if (existing.length > 0) {
@@ -294,11 +321,12 @@ export default function IndependentProjectChatWorkspace() {
         }
       }
       setConvId(idToLoad);
-      const snap = await apiFetch(`/api/conversations/${idToLoad}`);
+      loadedConvIdRef.current = idToLoad;
+      const snap = await apiFetch(`/api/conversations/${idToLoad}?msg_limit=50&msg_offset=0`, { signal: ctrl.signal });
       if (seq !== requestSeqRef.current) return;
       applySnapshot(snap);
     } catch (err: any) {
-      if (seq !== requestSeqRef.current) return;
+      if (err?.name === "AbortError" || seq !== requestSeqRef.current) return;
       if ((err.message || "").includes("404") || (err.message || "").includes("not found")) {
         if (typeof window !== "undefined") localStorage.removeItem(ACTIVE_CONV_KEY);
         setConvId("");
@@ -309,7 +337,7 @@ export default function IndependentProjectChatWorkspace() {
         setError(msg);
       }
     } finally {
-      if (!silent && seq === requestSeqRef.current) {
+      if (seq === requestSeqRef.current) {
         setLoading(false);
       }
     }
@@ -322,6 +350,7 @@ export default function IndependentProjectChatWorkspace() {
       body: JSON.stringify({ title: initialTitle }),
     });
     const newId = res.conversation.id;
+    loadedConvIdRef.current = newId;
     setConvId(newId);
     dispatchActiveConversation(newId);
     return newId;
@@ -333,17 +362,44 @@ export default function IndependentProjectChatWorkspace() {
       const nextId = e?.detail?.convId || "";
       if (!nextId) {
         requestSeqRef.current++;
+        abortCtrlRef.current?.abort();
         setLoading(false);
         setRestoreError("");
         setConvId("");
         resetEmptyState();
-      } else {
+      } else if (nextId !== loadedConvIdRef.current) {
         loadConversation(nextId);
       }
     };
     window.addEventListener("cp:conversation-selected", onSelected);
-    return () => window.removeEventListener("cp:conversation-selected", onSelected);
+    return () => {
+      abortCtrlRef.current?.abort();
+      window.removeEventListener("cp:conversation-selected", onSelected);
+    };
   }, [loadConversation, resetEmptyState]);
+
+  const loadOlderMessages = async () => {
+    if (!convId || loadingOlder || !hasMoreMessages) return;
+    setLoadingOlder(true);
+    const el = chatScrollRef.current;
+    const prevHeight = el?.scrollHeight || 0;
+    try {
+      const snap = await apiFetch(`/api/conversations/${convId}?msg_limit=50&msg_offset=${messages.length}`);
+      const older = snap?.messages || [];
+      setMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        return [...older.filter((m: any) => !seen.has(m.id)), ...prev];
+      });
+      setHasMoreMessages(Boolean(snap?.has_more_messages));
+      requestAnimationFrame(() => {
+        if (el) el.scrollTop = Math.max(0, el.scrollHeight - prevHeight);
+      });
+    } catch {
+      // ignore cleanly
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
 
   const fetchNotificationsAndProfile = useCallback(async () => {
     try {
@@ -481,7 +537,13 @@ export default function IndependentProjectChatWorkspace() {
   const unreadNotifs = useMemo(() => notifications.filter((n) => !n.read), [notifications]);
 
   useEffect(() => {
-    if (tab === "chat") endRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (tab !== "chat") return;
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+    if (nearBottom || sending) {
+      endRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
   }, [messages.length, sending, tab]);
 
   const handleChatFileSelect = async (file: File | null | undefined) => {
@@ -600,7 +662,18 @@ export default function IndependentProjectChatWorkspace() {
     const text = (override ?? command).trim();
     if (!text || sending) return;
     setError("");
+    setLastFailedCmd("");
     if (!override) setCommand("");
+    const lowCmd = text.toLowerCase();
+    if (lowCmd.includes("find") || lowCmd.includes("job")) setActiveAgentLabel("Job Hunter & Job Matcher (India-First Search)");
+    else if (lowCmd.includes("analyze")) setActiveAgentLabel("Resume Analysis Agent");
+    else if (lowCmd.includes("research")) setActiveAgentLabel("Company & Referral Researcher");
+    else if (lowCmd.includes("customize")) setActiveAgentLabel("Resume Customization Agent");
+    else if (lowCmd.includes("outreach") || lowCmd.includes("email")) setActiveAgentLabel("Outreach Agent");
+    else if (lowCmd.includes("interview")) setActiveAgentLabel("Interview Coach");
+    else if (lowCmd.includes("hr radar") || lowCmd.includes("hiring post")) setActiveAgentLabel("HR Radar Agent");
+    else setActiveAgentLabel("CareerPilot Master Orchestrator");
+
     setSending(true);
     const activeCid = explicitCid || (await ensureConversation(text.slice(0, 42)));
     setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: "user", content: text }]);
@@ -622,6 +695,10 @@ export default function IndependentProjectChatWorkspace() {
       });
       await loadConversation(activeCid, true);
       notifyWorkflowRefresh();
+      if (res?.action_data?.error) {
+        setLastFailedCmd(text);
+        setError(res.action_data.error);
+      }
       if (res?.action_data?.intent === "find_jobs" || res?.action_data?.intent === "filter_jobs") setTab("jobs");
       else if (res?.action_data?.intent === "hr_radar_discover" || res?.action_data?.intent === "hr_radar_analyze") setTab("hr_radar");
       else if (res?.action_data?.intent === "batch_prepare_top") setTab("tracker");
@@ -630,6 +707,7 @@ export default function IndependentProjectChatWorkspace() {
       else if (res?.action_data?.intent === "prepare_outreach") setTab("outreach");
       else if (res?.action_data?.intent === "interview_prep") setTab("interview");
     } catch (err: any) {
+      setLastFailedCmd(text);
       setError(err.message || "Request failed.");
     } finally {
       setSending(false);
@@ -1033,12 +1111,30 @@ export default function IndependentProjectChatWorkspace() {
   }, [hrRadarPosts, hrFilter]);
 
   const groupedTiers = useMemo(() => {
-    return [
-      { key: "strong", title: "A. Strong Matches (80%+)", items: filteredJobs.filter((j) => (j.match_score ?? 0) >= 80) },
-      { key: "good", title: "B. Good Matches (65%–79%)", items: filteredJobs.filter((j) => (j.match_score ?? 0) >= 65 && (j.match_score ?? 0) < 80) },
-      { key: "similar", title: "C. Similar Opportunities (45%–64%)", items: filteredJobs.filter((j) => (j.match_score ?? 0) >= 45 && (j.match_score ?? 0) < 65) },
-      { key: "low", title: "D. Low Matches (<45%)", items: filteredJobs.filter((j) => (j.match_score ?? 0) < 45) },
-    ].filter((g) => g.items.length > 0);
+    const getTier = (j: any) => {
+      const explicitTier = j.match_breakdown?.india_tier || j.match_breakdown?.v2_meta?.india_tier;
+      if (explicitTier) return explicitTier;
+      const loc = (j.location || "").toLowerCase();
+      if (/india|bangalore|bengaluru|hyderabad|pune|mumbai|delhi|ncr|noida|gurugram|chennai/i.test(loc)) {
+        return (j.match_score ?? 0) >= 70 ? "A. Strong India Matches" : "B. Other Relevant Indian Jobs";
+      }
+      if (/remote/i.test(loc) || /remote/i.test(j.work_mode || "")) return "C. Remote Jobs Open to India";
+      return "D. Similar Opportunities";
+    };
+    const buckets: Record<string, any[]> = {
+      "A. Strong India Matches": [],
+      "B. Other Relevant Indian Jobs": [],
+      "C. Remote Jobs Open to India": [],
+      "D. Similar Opportunities": [],
+    };
+    for (const j of filteredJobs) {
+      const k = getTier(j);
+      if (buckets[k]) buckets[k].push(j);
+      else buckets["D. Similar Opportunities"].push(j);
+    }
+    return Object.entries(buckets)
+      .filter(([, items]) => items.length > 0)
+      .map(([key, items]) => ({ key, title: key, items }));
   }, [filteredJobs]);
 
   const activeCust = customizedResumes.find((r) => r.id === activeCustId) || customizedResumes[0] || null;
@@ -1046,8 +1142,27 @@ export default function IndependentProjectChatWorkspace() {
   const activeIvMock = interviews.find((iv) => iv.job_id === ivJobId && iv.mode?.startsWith("mock_")) || null;
   const approvedContacts = contacts.filter((c) => c.approval_status === "approved");
 
+  const loadAgentTelemetry = useCallback(async () => {
+    setLoadingAgents(true);
+    try {
+      const res = await apiFetch("/api/agents/status");
+      setAgentTelemetry(res);
+    } catch {
+      // keep silent; UI only displays real telemetry when fetched
+    } finally {
+      setLoadingAgents(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === "agents") {
+      loadAgentTelemetry();
+    }
+  }, [tab, loadAgentTelemetry]);
+
   const tabs: { id: WorkspaceTab; label: string; badge?: number }[] = [
     { id: "chat", label: "Chat" },
+    { id: "agents", label: "AI Team" },
     { id: "resume", label: "Resume" },
     { id: "jobs", label: "Jobs", badge: jobs.length },
     { id: "hr_radar", label: "HR Radar", badge: hrRadarPosts.length },
@@ -1076,7 +1191,7 @@ export default function IndependentProjectChatWorkspace() {
                 </div>
               </div>
               <div className="h-1.5 w-full rounded-full bg-[#090909] overflow-hidden">
-                <div className="h-full bg-[#E8D27D]" style={{ width: `${uploadProgress}%` }} />
+                <div className="h-full bg-[#E8D27D] transition-[width] duration-200 ease-out" style={{ width: `${uploadProgress}%` }} />
               </div>
             </div>
           ) : uploadConfirmed ? (
@@ -1108,7 +1223,7 @@ export default function IndependentProjectChatWorkspace() {
         </div>
       )}
 
-      <div className="rounded-2xl bg-[#171717] border border-[#292929] focus-within:border-[#E8D27D]/60 px-4 py-3 transition-colors">
+      <div className="rounded-2xl bg-[#161616] border border-[#292929] cp-surface-sheen focus-within:border-[#E8D27D]/60 focus-within:shadow-[0_0_0_1px_rgba(232,210,125,0.2)] px-4 py-3 transition-all duration-200">
         <textarea
           rows={messages.length === 0 && tab === "chat" ? 2 : 1}
           value={command}
@@ -1158,7 +1273,7 @@ export default function IndependentProjectChatWorkspace() {
             onClick={() => sendCommand()}
             disabled={sending || !command.trim()}
             aria-label="Send"
-            className="w-8 h-8 rounded-full bg-[#E8D27D] hover:bg-[#F0DFA0] text-[#090909] flex items-center justify-center disabled:opacity-35 cursor-pointer"
+            className="w-8 h-8 rounded-full bg-[#E8D27D] hover:bg-[#F0DFA0] text-[#090909] flex items-center justify-center shadow-[0_4px_12px_-4px_rgba(232,210,125,0.5)] transition-all duration-150 active:scale-95 disabled:opacity-35 cursor-pointer"
           >
             {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowUp className="w-4 h-4" />}
           </button>
@@ -1168,9 +1283,9 @@ export default function IndependentProjectChatWorkspace() {
   );
 
   return (
-    <div className="flex-1 flex flex-col min-h-[calc(100vh-1rem)] py-3">
+    <div className="flex-1 flex flex-col h-full min-h-0 overflow-hidden py-3">
       {/* Compact Header + Inline 8-Tab Workflow Switcher Inside This Chat */}
-      <div className="flex flex-col gap-2.5 pb-3 border-b border-[#292929]">
+      <div className="flex flex-col gap-2.5 pb-3 border-b border-[#292929] shrink-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-sm font-semibold text-[#F5F5F5] truncate">
@@ -1183,6 +1298,19 @@ export default function IndependentProjectChatWorkspace() {
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {(sending || preparing || busyKey === "analyze") && (
+              <button
+                type="button"
+                onClick={() => setTab("agents")}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] bg-[#28230F] border border-[#E8D27D]/40 text-[#E8D27D] cursor-pointer cp-toast-enter"
+              >
+                <span className="relative flex h-1.5 w-1.5">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#E8D27D] opacity-75" />
+                  <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-[#E8D27D]" />
+                </span>
+                <span className="max-w-[160px] truncate">{activeAgentLabel || "AI Agent Working"}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => toggleConversationMonitor(monitor?.interval_minutes || 60)}
@@ -1230,7 +1358,7 @@ export default function IndependentProjectChatWorkspace() {
                 )}
               </button>
               {showNotifPanel && (
-                <div className="absolute right-0 mt-2 w-80 max-h-96 overflow-y-auto rounded-xl bg-[#141414] border border-[#292929] p-3 z-40 space-y-2 shadow-xl">
+                <div className="absolute right-0 mt-2 w-80 max-h-96 overflow-y-auto rounded-xl bg-[#141414] border border-[#292929] cp-surface-sheen cp-modal-enter p-3 z-40 space-y-2 shadow-xl">
                   <div className="flex items-center justify-between pb-1.5 border-b border-[#292929] text-xs">
                     <span className="font-semibold text-[#F5F5F5]">Instant Job Notifications</span>
                     <button
@@ -1285,15 +1413,16 @@ export default function IndependentProjectChatWorkspace() {
               key={t.id}
               type="button"
               onClick={() => setTab(t.id)}
-              className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all duration-150 active:scale-[0.98] cursor-pointer ${
                 tab === t.id
-                  ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/40"
-                  : "bg-[#141414] text-[#A1A1AA] border-[#292929] hover:text-[#F5F5F5]"
+                  ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/45 shadow-[inset_0_1px_0_rgba(240,223,160,0.12)]"
+                  : "bg-[#141414] text-[#A1A1AA] border-[#292929] hover:text-[#F5F5F5] hover:border-[#3A3A3A]"
               }`}
             >
+              {t.id === "agents" && <Cpu className="w-3.5 h-3.5 text-[#E8D27D]" />}
               <span>{t.label}</span>
               {typeof t.badge === "number" && t.badge > 0 && (
-                <span className="px-1.5 py-0.2 rounded bg-[#0D0D0D] text-[10px] text-[#E8D27D]">
+                <span className="px-1.5 py-0.2 rounded bg-[#0D0D0D] text-[10px] text-[#E8D27D] tabular-nums">
                   {t.badge}
                 </span>
               )}
@@ -1303,13 +1432,26 @@ export default function IndependentProjectChatWorkspace() {
       </div>
 
       {error && (
-        <div className="mt-3 p-3 rounded-xl bg-[#261616] border border-[#492727] text-xs text-[#E28A8A] flex items-center justify-between">
+        <div className="mt-3 p-3 rounded-xl bg-[#261616] border border-[#492727] text-xs text-[#E28A8A] flex items-center justify-between gap-2 cp-toast-enter">
           <span>{error}</span>
-          <button type="button" onClick={() => setError("")} className="cursor-pointer"><X className="w-3.5 h-3.5" /></button>
+          <div className="flex items-center gap-2 shrink-0">
+            {lastFailedCmd && (
+              <button
+                type="button"
+                onClick={() => sendCommand(lastFailedCmd, convId || undefined)}
+                className="px-2.5 py-1 rounded bg-[#28230F] border border-[#E8D27D]/40 text-[#E8D27D] text-[11px] font-medium cursor-pointer"
+              >
+                Retry
+              </button>
+            )}
+            <button type="button" onClick={() => { setError(""); setLastFailedCmd(""); }} className="cursor-pointer">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
       {notice && (
-        <div className="mt-3 p-3 rounded-xl bg-[#28230F] border border-[#E8D27D]/30 text-xs text-[#E8D27D] flex items-center justify-between">
+        <div className="mt-3 p-3 rounded-xl bg-[#28230F] border border-[#E8D27D]/30 text-xs text-[#E8D27D] flex items-center justify-between cp-toast-enter">
           <span>{notice}</span>
           <button type="button" onClick={() => setNotice("")} className="cursor-pointer"><X className="w-3.5 h-3.5" /></button>
         </div>
@@ -1317,7 +1459,7 @@ export default function IndependentProjectChatWorkspace() {
 
       {/* Conversational Job Preferences Card */}
       {showPrefCard && (
-        <div className="mt-3 rounded-2xl border border-[#E8D27D]/35 bg-[#141414] p-4 space-y-3.5">
+        <div className="mt-3 rounded-2xl border border-[#E8D27D]/35 bg-[#141414] cp-surface-sheen cp-modal-enter p-4 space-y-3.5">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-[#F5F5F5]">Job Preferences for This Chat</h2>
             <button type="button" onClick={() => setShowPrefCard(false)} className="text-[#71717A] cursor-pointer"><X className="w-4 h-4" /></button>
@@ -1398,11 +1540,11 @@ export default function IndependentProjectChatWorkspace() {
       )}
 
       {/* TAB CONTENT AREA */}
-      <div className="flex-1 overflow-y-auto py-4 space-y-5">
+      <div ref={chatScrollRef} className="flex-1 min-h-0 overflow-y-auto py-4 space-y-5">
         {loading ? (
           <div className="py-12 text-center text-xs text-[#A1A1AA]">
-            <Loader2 className="w-5 h-5 animate-spin text-[#E8D27D] mx-auto mb-2" />
-            Restoring isolated conversation state...
+            <Loader2 className="w-4 h-4 animate-spin text-[#E8D27D] mx-auto mb-2" />
+            Loading conversation...
           </div>
         ) : restoreError ? (
           <div className="py-12 text-center space-y-3">
@@ -1412,17 +1554,21 @@ export default function IndependentProjectChatWorkspace() {
             </SecondaryButton>
           </div>
         ) : tab === "chat" ? (
-          messages.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-12 space-y-6">
-              <div className="text-center space-y-2 max-w-lg">
-                <div className="w-11 h-11 rounded-2xl bg-[#28230F] border border-[#E8D27D]/35 flex items-center justify-center mx-auto">
-                  <Bot className="w-5 h-5 text-[#E8D27D]" />
+          messages.length === 0 && !sending ? (
+            <div className="flex flex-col items-center justify-center py-8 sm:py-12 space-y-6 cp-msg-enter">
+              <div className="text-center space-y-3 max-w-xl">
+                <div className="flex justify-center">
+                  <CareerPilotEmblem size="lg" active={uploading || busyKey === "analyze"} />
                 </div>
-                <h1 className="text-2xl font-semibold text-[#F5F5F5]">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#141414] border border-[#292929] text-[10px] tracking-wider uppercase text-[#E8D27D]">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#86B99A]" />
+                  <span>Master Orchestrator · 6 Agents Ready</span>
+                </div>
+                <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#F5F5F5]">
                   What&apos;s your next career move?
                 </h1>
-                <p className="text-xs text-[#A1A1AA]">
-                  Each chat is an isolated job hunting project. Upload your resume, pick preferences, find unique jobs, research HR contacts, customize resumes, send cold emails, and practice interviews here.
+                <p className="text-xs sm:text-sm text-[#A1A1AA] leading-relaxed">
+                  Command your personal AI career team. Discover verified India jobs, research company HR &amp; referral contacts, tailor your resume, draft emails, and train for interviews inside one isolated project.
                 </p>
               </div>
               <div className="flex flex-wrap justify-center gap-2 max-w-2xl">
@@ -1432,6 +1578,7 @@ export default function IndependentProjectChatWorkspace() {
                   { label: "Find 20 Python Jobs", fn: () => sendCommand("@CareerPilot find 20 Python Developer jobs in India"), icon: Briefcase },
                   { label: "Find Remote AI/ML Jobs", fn: () => sendCommand("@CareerPilot find 20 AI/ML Engineer remote jobs"), icon: Sparkles },
                   { label: "Analyze Resume", fn: () => sendCommand("@CareerPilot analyze my resume"), icon: FileText },
+                  { label: "Inspect AI Team", fn: () => setTab("agents"), icon: Cpu },
                 ].map((q) => {
                   const Icon = q.icon;
                   return (
@@ -1439,7 +1586,7 @@ export default function IndependentProjectChatWorkspace() {
                       key={q.label}
                       type="button"
                       onClick={q.fn}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#141414] hover:bg-[#191919] border border-[#292929] hover:border-[#E8D27D]/40 text-xs text-[#F5F5F5] cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#141414] hover:bg-[#191919] border border-[#292929] hover:border-[#E8D27D]/45 hover:-translate-y-0.5 text-xs text-[#F5F5F5] transition-all duration-150 active:scale-[0.98] cursor-pointer"
                     >
                       <Icon className="w-3.5 h-3.5 text-[#E8D27D]" />
                       <span>{q.label}</span>
@@ -1450,17 +1597,38 @@ export default function IndependentProjectChatWorkspace() {
             </div>
           ) : (
             <div className="space-y-5 max-w-3xl mx-auto">
+              {resume && (
+                <div className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#141414] border border-[#292929] cp-surface-sheen text-xs cp-msg-enter">
+                  <div className="flex items-center gap-2 text-[#A1A1AA] truncate">
+                    <FileCheck2 className="w-3.5 h-3.5 text-[#86B99A] shrink-0" />
+                    <span>Attached Resume: <strong className="text-[#F5F5F5]">{resume.file_name}</strong></span>
+                  </div>
+                  <button type="button" onClick={() => setTab("resume")} className="text-[11px] text-[#E8D27D] hover:underline shrink-0 cursor-pointer">
+                    View Analysis
+                  </button>
+                </div>
+              )}
+              {hasMoreMessages && (
+                <div className="text-center">
+                  <button
+                    type="button"
+                    onClick={loadOlderMessages}
+                    disabled={loadingOlder}
+                    className="px-3 py-1 rounded-full bg-[#141414] border border-[#292929] text-[11px] text-[#E8D27D] hover:border-[#E8D27D]/40 cursor-pointer disabled:opacity-50"
+                  >
+                    {loadingOlder ? "Loading older messages..." : "Load earlier messages"}
+                  </button>
+                </div>
+              )}
               {messages.map((m) => (
-                <div key={m.id} className={`flex ${m.role === "user" ? "justify-end" : "items-start gap-3"}`}>
+                <div key={m.id} className={`flex cp-msg-enter ${m.role === "user" ? "justify-end" : "items-start gap-3"}`}>
                   {m.role === "user" ? (
-                    <div className="max-w-[82%] rounded-2xl px-4 py-2.5 bg-[#191919] border border-[#292929] text-sm text-[#F5F5F5]">
+                    <div className="max-w-[82%] rounded-2xl px-4 py-2.5 bg-[#191919] border border-[#292929] cp-surface-sheen text-sm text-[#F5F5F5]">
                       {m.content}
                     </div>
                   ) : (
                     <>
-                      <div className="w-7 h-7 rounded-full bg-[#28230F] border border-[#E8D27D]/35 flex items-center justify-center shrink-0 mt-0.5">
-                        <Bot className="w-3.5 h-3.5 text-[#E8D27D]" />
-                      </div>
+                      <CareerPilotEmblem size="xs" interactive={false} className="mt-0.5" />
                       <div className="flex-1 min-w-0 space-y-2">
                         <SimpleMarkdown text={m.content} />
                       </div>
@@ -1469,17 +1637,63 @@ export default function IndependentProjectChatWorkspace() {
                 </div>
               ))}
               {sending && (
-                <div className="flex items-center gap-2 text-xs text-[#E8D27D]">
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>CareerPilot agents working inside this conversation...</span>
+                <div className="rounded-xl border border-[#E8D27D]/30 bg-[#141414] cp-surface-sheen p-4 space-y-3 cp-msg-enter">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 text-xs text-[#E8D27D] font-medium">
+                      <CareerPilotEmblem size="xs" active interactive={false} />
+                      <span>{activeAgentLabel}</span>
+                    </div>
+                    <div className="flex items-center gap-1 pr-1" aria-hidden="true">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#E8D27D] cp-typing-dot" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#E8D27D] cp-typing-dot" style={{ animationDelay: "180ms" }} />
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#E8D27D] cp-typing-dot" style={{ animationDelay: "360ms" }} />
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    <div className="h-3 w-4/5 rounded cp-skeleton-shimmer" />
+                    <div className="h-3 w-3/5 rounded cp-skeleton-shimmer" />
+                  </div>
                 </div>
               )}
               <div ref={endRef} />
             </div>
           )
+        ) : tab === "agents" ? (
+          <div className="space-y-4 cp-msg-enter">
+            <div className="rounded-xl border border-[#292929] bg-[#141414] cp-surface-sheen p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-[#F5F5F5]">Six Specialized Agents + Master Orchestrator</h2>
+                <p className="text-xs text-[#A1A1AA] mt-0.5">
+                  Real live coordination state from your backend agents. Active tasks illuminate in real time.
+                </p>
+              </div>
+              <SecondaryButton onClick={loadAgentTelemetry} disabled={loadingAgents}>
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingAgents ? "animate-spin text-[#E8D27D]" : ""}`} />
+                <span>Refresh Status</span>
+              </SecondaryButton>
+            </div>
+            {agentTelemetry ? (
+              <AgentConstellation
+                orchestrator={agentTelemetry.orchestrator}
+                agents={agentTelemetry.agents || []}
+                workflow={agentTelemetry.workflow || []}
+                liveWorkingLabel={sending ? activeAgentLabel : preparing ? "Company & Referral Researcher" : ""}
+                compact
+              />
+            ) : (
+              <div className="space-y-3">
+                <div className="h-24 rounded-xl border border-[#292929] cp-skeleton-shimmer" />
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {[1, 2, 3].map((k) => (
+                    <div key={k} className="h-36 rounded-xl border border-[#292929] cp-skeleton-shimmer" />
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         ) : tab === "resume" ? (
-          <div className="space-y-4">
-            <div className="rounded-xl border border-[#292929] bg-[#141414] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-4 cp-msg-enter">
+            <div className="rounded-xl border border-[#292929] bg-[#141414] cp-surface-sheen p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h2 className="text-sm font-semibold text-[#F5F5F5]">
                   {resume ? resume.file_name : "No resume attached to this conversation"}
@@ -1506,22 +1720,64 @@ export default function IndependentProjectChatWorkspace() {
                     </SecondaryButton>
                     <PrimaryButton onClick={runAnalyzeResume} disabled={busyKey === "analyze"}>
                       {busyKey === "analyze" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileCheck2 className="w-3.5 h-3.5" />}
-                      <span>Analyze Resume</span>
+                      <span>{busyKey === "analyze" ? "Analyzing..." : "Analyze Resume"}</span>
                     </PrimaryButton>
                   </>
                 )}
               </div>
             </div>
 
+            {busyKey === "analyze" && (
+              <div className="rounded-xl border border-[#E8D27D]/30 bg-[#141414] p-4 space-y-2.5 cp-msg-enter">
+                <div className="flex items-center justify-between text-xs text-[#E8D27D]">
+                  <span className="inline-flex items-center gap-2 font-medium">
+                    <CareerPilotEmblem size="xs" active interactive={false} />
+                    <span>Resume Analysis Agent extracting verified skills, projects &amp; education...</span>
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[#0D0D0D] overflow-hidden">
+                  <div className="h-full w-2/3 rounded-full cp-skeleton-shimmer bg-[#E8D27D]/70" />
+                </div>
+              </div>
+            )}
+
             {analysis && (
               <div className="rounded-xl border border-[#292929] bg-[#141414] p-5 space-y-3 text-xs">
-                <h3 className="text-sm font-semibold text-[#E8D27D]">Resume Analysis Results</h3>
+                <h3 className="text-sm font-semibold text-[#E8D27D]">Candidate Profile &amp; Resume Analysis</h3>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11px]">
+                  <div className="p-2.5 rounded-lg bg-[#101010] border border-[#292929]">
+                    <span className="text-[#71717A]">Programming Languages:</span>
+                    <div className="text-[#F5F5F5] mt-0.5">{(analysis.programming_languages || []).join(", ") || "See extracted skills"}</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#101010] border border-[#292929]">
+                    <span className="text-[#71717A]">Frameworks &amp; Libraries:</span>
+                    <div className="text-[#F5F5F5] mt-0.5">{(analysis.frameworks || []).join(", ") || "None detected"}</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#101010] border border-[#292929]">
+                    <span className="text-[#71717A]">Tools &amp; Databases:</span>
+                    <div className="text-[#F5F5F5] mt-0.5">{(analysis.tools || []).join(", ") || "None detected"}</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#101010] border border-[#292929]">
+                    <span className="text-[#71717A]">Education &amp; Degree:</span>
+                    <div className="text-[#F5F5F5] mt-0.5">
+                      {(analysis.education || []).map((e: any) => `${e.degree || ""}${e.institution ? ` · ${e.institution}` : ""}`).filter(Boolean).join(" | ") || "Not listed"}
+                    </div>
+                  </div>
+                </div>
+                {(analysis.projects || []).length > 0 && (
+                  <div>
+                    <span className="font-medium text-[#F5F5F5]">Extracted Projects ({analysis.projects.length}): </span>
+                    <span className="text-[#A1A1AA]">
+                      {analysis.projects.map((p: any) => `${p.name || "Project"}${(p.tech_stack || []).length ? ` (${p.tech_stack.slice(0, 4).join(", ")})` : ""}`).join(" · ")}
+                    </span>
+                  </div>
+                )}
                 <div>
-                  <span className="font-medium text-[#F5F5F5]">Verified Skills: </span>
+                  <span className="font-medium text-[#F5F5F5]">All Verified Skills: </span>
                   <span className="text-[#86B99A]">{(analysis.skills_detected || []).join(", ")}</span>
                 </div>
                 <div>
-                  <span className="font-medium text-[#F5F5F5]">Missing / Weak Keywords: </span>
+                  <span className="font-medium text-[#F5F5F5]">Missing / Weak Keywords vs Preferences: </span>
                   <span className="text-[#DDBB72]">{(analysis.missing_or_weak_keywords || []).join(", ") || "None"}</span>
                 </div>
                 <ul className="space-y-1 text-[#A1A1AA] pt-1">
@@ -1583,7 +1839,7 @@ export default function IndependentProjectChatWorkspace() {
                     Unique Jobs in This Chat ({filteredJobs.length} / {jobs.length}) · {selectedJobs.length} selected
                   </h2>
                   <p className="text-[11px] text-[#71717A]">
-                    Deduplicated &amp; scored using Priority Model (30% Skills · 25% Eligibility · 20% Freshness · 15% Role · 10% Location).
+                    India-first two-stage matching (30% Skills · 25% Projects · 15% Role · 15% Experience · 10% Education · 5% Location).
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -1687,53 +1943,88 @@ export default function IndependentProjectChatWorkspace() {
               {showSourcesTable && sourceStatuses.length > 0 && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-2 border-t border-[#292929]">
                   {sourceStatuses.map((s: any, idx: number) => (
-                    <div key={idx} className="p-2.5 rounded-lg bg-[#101010] border border-[#292929] text-[11px]">
+                    <div key={idx} className="p-2.5 rounded-lg bg-[#101010] border border-[#292929] text-[11px] space-y-0.5">
                       <div className="flex items-center justify-between font-medium text-[#F5F5F5]">
                         <span>{s.source}</span>
                         <StatusPill status={s.status} />
                       </div>
-                      <p className="text-[#A1A1AA] mt-0.5">
-                        Discovered: {s.discovered ?? s.count ?? 0} · Unique retained: {s.unique_retained ?? 0}
+                      <p className="text-[#A1A1AA]">
+                        Retrieved: {s.discovered ?? s.count ?? 0} · India retained: {s.unique_retained ?? 0}
                       </p>
-                      <p className="text-[#71717A] truncate">{s.message}</p>
+                      {((s.rejected_by_location ?? 0) > 0 || (s.rejected_by_role ?? 0) > 0) && (
+                        <p className="text-[#71717A]">
+                          Rejected — Location: {s.rejected_by_location ?? 0} · Role: {s.rejected_by_role ?? 0}
+                        </p>
+                      )}
+                      <p className="text-[#71717A] truncate" title={s.access_restrictions || s.message}>
+                        {s.access_restrictions || s.message}
+                      </p>
                     </div>
                   ))}
                 </div>
               )}
             </div>
 
-            {jobs.length === 0 ? (
+            {sending && (
+              <div className="space-y-2.5">
+                {[1, 2, 3].map((sk) => (
+                  <div key={sk} className="p-4 rounded-xl border border-[#292929] bg-[#141414] space-y-2.5">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl cp-skeleton-shimmer" />
+                      <div className="flex-1 space-y-2">
+                        <div className="h-4 w-2/5 rounded cp-skeleton-shimmer" />
+                        <div className="h-3 w-1/3 rounded cp-skeleton-shimmer" />
+                      </div>
+                    </div>
+                    <div className="h-3 w-4/5 rounded cp-skeleton-shimmer" />
+                  </div>
+                ))}
+              </div>
+            )}
+            {jobs.length === 0 && !sending ? (
               <div className="rounded-xl border border-dashed border-[#292929] p-8 text-center text-xs text-[#A1A1AA]">
                 No jobs searched in this conversation yet. Ask CareerPilot below or click &ldquo;Preferences&rdquo; to search.
               </div>
             ) : (
               groupedTiers.map((tier) => (
-                <div key={tier.key} className="space-y-2">
+                <div key={tier.key} className="space-y-2.5">
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-[#E8D27D]">
                     {tier.title} ({tier.items.length})
                   </h3>
                   {tier.items.map((j) => {
                     const isExp = expandedJobId === j.id;
+                    const initials = (j.company || "CP")
+                      .split(/\s+/)
+                      .filter(Boolean)
+                      .slice(0, 2)
+                      .map((w: string) => w.charAt(0).toUpperCase())
+                      .join("") || "CP";
                     return (
                       <div
                         key={j.id}
-                        className={`p-4 rounded-xl border ${
-                          j.selected ? "border-[#E8D27D]/50 bg-[#1B1810]" : "border-[#292929] bg-[#141414]"
+                        className={`p-4 rounded-xl border cp-card-3d cp-msg-enter ${
+                          j.selected ? "border-[#E8D27D]/55 bg-[#1B1810]" : "border-[#292929] bg-[#141414]"
                         }`}
                       >
-                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
-                          <div className="flex items-start gap-2.5 min-w-0">
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                          <div className="flex items-start gap-3 min-w-0">
                             <input
                               type="checkbox"
                               checked={Boolean(j.selected)}
                               onChange={(e) => toggleSelectJob(j.id, e.target.checked)}
-                              className="mt-1 accent-[#E8D27D] cursor-pointer"
+                              className="mt-2 accent-[#E8D27D] cursor-pointer"
                             />
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex items-center gap-2 shrink-0 mt-0.5">
+                              <div className="w-9 h-9 rounded-xl bg-[#191919] border border-[#292929] flex items-center justify-center text-[11px] font-semibold text-[#E8D27D] shadow-[inset_0_1px_0_rgba(240,223,160,0.08)]">
+                                {initials}
+                              </div>
+                              <MatchScoreRing score={j.match_score ?? 0} size={40} />
+                            </div>
+                            <div className="min-w-0 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="text-sm font-semibold text-[#F5F5F5]">{j.title}</span>
-                                <span className="px-2 py-0.5 rounded bg-[#28230F] text-[#E8D27D] text-[11px] font-semibold">
-                                  {j.match_score ?? 0}% · {j.match_breakdown?.priority_tier || j.match_category}
+                                <span className="px-2 py-0.5 rounded bg-[#28230F] border border-[#E8D27D]/25 text-[#E8D27D] text-[10px] font-semibold">
+                                  {j.match_breakdown?.priority_tier || j.match_category}
                                 </span>
                                 {(j.match_breakdown?.v2_meta?.eligibility_code) && (
                                   <span className="px-2 py-0.5 rounded bg-[#191919] border border-[#292929] text-[10px] text-[#86B99A]">
@@ -1745,27 +2036,33 @@ export default function IndependentProjectChatWorkspace() {
                                     {j.freshness_bucket || j.match_breakdown?.v2_meta?.freshness_bucket}
                                   </span>
                                 )}
-                                {j.match_breakdown?.v2_meta?.application_route?.route_type && (
-                                  <span className="px-2 py-0.5 rounded bg-[#191919] border border-[#E8D27D]/25 text-[10px] text-[#E8D27D]">
-                                    {j.match_breakdown.v2_meta.application_route.route_type}
-                                  </span>
-                                )}
-                                {j.strategy?.strategy_code && (
-                                  <span className="px-2 py-0.5 rounded bg-[#191919] border border-[#E8D27D]/30 text-[10px] text-[#E8D27D]">
-                                    {j.strategy.strategy_code}: {j.strategy.strategy_name}
-                                  </span>
+                                {j.application_status && j.application_status !== "DISCOVERED" && (
+                                  <StatusPill status={j.application_status} />
                                 )}
                               </div>
-                              <div className="flex flex-wrap items-center gap-x-2.5 text-[11px] text-[#A1A1AA]">
+                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[#A1A1AA]">
                                 <span className="text-[#F5F5F5] font-medium">{j.company}</span>
                                 <span className="inline-flex items-center gap-1">
                                   <MapPin className="w-3 h-3 text-[#71717A]" /> {j.location} {j.work_mode ? `· ${j.work_mode}` : ""}
                                 </span>
+                                {j.experience_required && <span>Exp: {j.experience_required}</span>}
                                 {j.posted_date && <span>Posted: {j.posted_date}</span>}
                                 {j.salary && <span className="text-[#86B99A]">{j.salary}</span>}
                                 <span className="px-1.5 py-0.5 rounded bg-[#191919] border border-[#292929]">{j.source}</span>
                               </div>
-                              {j.why_suitable && <p className="text-[11px] text-[#A1A1AA]">{j.why_suitable}</p>}
+                              {(j.matching_skills || []).length > 0 && (
+                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                  {(j.matching_skills as string[]).slice(0, 5).map((sk) => (
+                                    <span
+                                      key={sk}
+                                      className="px-1.5 py-0.5 rounded bg-[#16221b]/80 border border-[#2a3f32] text-[10px] text-[#86B99A]"
+                                    >
+                                      {sk}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              {j.why_suitable && <p className="text-[11px] text-[#A1A1AA] line-clamp-2">{j.why_suitable}</p>}
                             </div>
                           </div>
                           <div className="flex flex-wrap gap-1.5 shrink-0 justify-end max-w-[340px]">
@@ -1791,7 +2088,7 @@ export default function IndependentProjectChatWorkspace() {
                             <button
                               type="button"
                               onClick={() => setExpandedJobId(isExp ? null : j.id)}
-                              className="px-2 py-1 rounded-lg bg-[#191919] border border-[#292929] text-[11px] text-[#A1A1AA] cursor-pointer"
+                              className="px-2.5 py-1 rounded-lg bg-[#191919] hover:bg-[#222222] border border-[#292929] hover:border-[#3A3A3A] text-[11px] text-[#A1A1AA] hover:text-[#F5F5F5] transition-all duration-150 active:scale-[0.97] cursor-pointer"
                             >
                               {isExp ? "Hide Job" : "View Job"}
                             </button>
@@ -1799,9 +2096,27 @@ export default function IndependentProjectChatWorkspace() {
                               type="button"
                               onClick={() => prepareSingleJob(j.id)}
                               disabled={busyKey === `prep-${j.id}`}
-                              className="px-2 py-1 rounded-lg bg-[#191919] border border-[#E8D27D]/30 text-[11px] text-[#E8D27D] cursor-pointer disabled:opacity-50"
+                              className="px-2.5 py-1 rounded-lg bg-[#191919] hover:bg-[#222222] border border-[#E8D27D]/30 hover:border-[#E8D27D]/60 text-[11px] text-[#E8D27D] transition-all duration-150 active:scale-[0.97] cursor-pointer disabled:opacity-50"
                             >
                               {busyKey === `prep-${j.id}` ? "Preparing..." : "Prepare Application"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const hasCompanyContacts = contacts.some((c) => c.job_id === j.id || (c.company || "").toLowerCase() === (j.company || "").toLowerCase());
+                                if (hasCompanyContacts) setTab("contacts");
+                                else prepareSingleJob(j.id);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-[#191919] hover:bg-[#222222] border border-[#292929] hover:border-[#E8D27D]/40 text-[11px] text-[#A1A1AA] hover:text-[#F5F5F5] transition-all duration-150 active:scale-[0.97] cursor-pointer"
+                            >
+                              Find HR
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setTab(contacts.some((c) => c.job_id === j.id && c.approval_status === "approved") ? "outreach" : "contacts")}
+                              className="px-2.5 py-1 rounded-lg bg-[#191919] hover:bg-[#222222] border border-[#292929] hover:border-[#E8D27D]/40 text-[11px] text-[#A1A1AA] hover:text-[#F5F5F5] transition-all duration-150 active:scale-[0.97] cursor-pointer"
+                            >
+                              Prepare Email
                             </button>
                             <button
                               type="button"
@@ -1813,34 +2128,90 @@ export default function IndependentProjectChatWorkspace() {
                                 navigator.clipboard?.writeText(dmText);
                                 setNotice(`Copied LinkedIn DM for ${j.company}`);
                               }}
-                              className="px-2 py-1 rounded-lg bg-[#191919] border border-[#292929] text-[11px] text-[#A1A1AA] cursor-pointer"
+                              className="px-2.5 py-1 rounded-lg bg-[#191919] hover:bg-[#222222] border border-[#292929] hover:border-[#3A3A3A] text-[11px] text-[#A1A1AA] hover:text-[#F5F5F5] transition-all duration-150 active:scale-[0.97] cursor-pointer"
                             >
                               Copy LinkedIn DM
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setTab(contacts.some((c) => c.job_id === j.id && c.approval_status === "approved") ? "outreach" : "contacts")}
-                              className="px-2 py-1 rounded-lg bg-[#191919] border border-[#292929] text-[11px] text-[#A1A1AA] cursor-pointer"
-                            >
-                              Prepare Email
                             </button>
                             <a
                               href={j.application_url}
                               target="_blank"
                               rel="noreferrer"
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#E8D27D] text-[#090909] text-[11px] font-semibold"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#E8D27D] hover:bg-[#F0DFA0] text-[#090909] text-[11px] font-semibold transition-all duration-150 active:scale-[0.97]"
                             >
                               Apply <ExternalLink className="w-3 h-3" />
                             </a>
                           </div>
                         </div>
                         {isExp && (
-                          <div className="mt-3 pt-3 border-t border-[#292929] space-y-2 text-xs">
-                            <div className="flex flex-wrap gap-3 text-[11px]">
-                              <span className="text-[#86B99A]"><strong>Matching:</strong> {(j.matching_skills || []).join(", ") || "None"}</span>
-                              <span className="text-[#DDBB72]"><strong>Missing:</strong> {(j.missing_skills || []).join(", ") || "None"}</span>
+                          <div className="mt-3 pt-3 border-t border-[#292929] space-y-3 text-xs cp-accordion-enter">
+                            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-[11px]">
+                              {[
+                                ["Skills Match", `${j.match_breakdown?.skills_match?.percentage ?? 0}%`],
+                                ["Projects", `${j.match_breakdown?.project_relevance?.percentage ?? 0}%`],
+                                ["Experience", j.match_breakdown?.experience_eligibility?.code || j.match_breakdown?.v2_meta?.eligibility_code || "CHECK"],
+                                ["Education", j.match_breakdown?.education_eligibility?.status || "Checked"],
+                                ["Location", j.match_breakdown?.location_match?.label || j.location],
+                                ["Missing", (j.missing_skills || []).slice(0, 3).join(", ") || "None"],
+                                ["Final Score", `${j.match_breakdown?.final_match_score ?? j.match_score ?? 0}%`],
+                              ].map(([k, v]) => (
+                                <div key={String(k)} className="p-2 rounded bg-[#101010] border border-[#292929]">
+                                  <div className="text-[10px] text-[#71717A]">{k}</div>
+                                  <div className="text-[#F5F5F5] font-medium truncate">{String(v)}</div>
+                                </div>
+                              ))}
                             </div>
-                            <p className="text-[#A1A1AA] whitespace-pre-wrap max-h-48 overflow-y-auto">{j.description}</p>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+                              <div className="p-2.5 rounded-lg bg-[#101010] border border-[#292929] space-y-1">
+                                <div className="font-semibold text-[#86B99A]">Why this job matches</div>
+                                {(j.match_breakdown?.why_matches || []).length > 0 ? (
+                                  <ul className="list-disc list-inside text-[#A1A1AA] space-y-0.5">
+                                    {(j.match_breakdown.why_matches as string[]).map((wm, wi) => (
+                                      <li key={wi}>{wm}</li>
+                                    ))}
+                                  </ul>
+                                ) : (
+                                  <p className="text-[#A1A1AA]">Matching skills: {(j.matching_skills || []).join(", ") || "None"}</p>
+                                )}
+                              </div>
+                              <div className="p-2.5 rounded-lg bg-[#101010] border border-[#292929] space-y-1">
+                                <div className="font-semibold text-[#DDBB72]">Missing requirements &amp; notes</div>
+                                {(j.match_breakdown?.missing_requirements || []).length > 0 ? (
+                                  <ul className="list-disc list-inside text-[#A1A1AA] space-y-0.5">
+                                    {(j.match_breakdown.missing_requirements as string[]).map((mr, mi) => (
+                                      <li key={mi}>{mr}</li>
+                                    ))}
+                                  </ul>
+                                ) : (
+                                  <p className="text-[#A1A1AA]">Missing skills: {(j.missing_skills || []).join(", ") || "None"}</p>
+                                )}
+                              </div>
+                            </div>
+                            {j.match_breakdown?.v2_meta?.structured_jd ? (
+                              <div className="space-y-2 text-[11px] bg-[#101010] p-3 rounded-lg border border-[#292929] max-h-72 overflow-y-auto">
+                                {j.match_breakdown.v2_meta.structured_jd.jd_notice && (
+                                  <div className="text-[#DDBB72] font-medium">{j.match_breakdown.v2_meta.structured_jd.jd_notice}</div>
+                                )}
+                                <div><strong className="text-[#E8D27D]">1. About the role:</strong> <span className="text-[#A1A1AA]">{j.match_breakdown.v2_meta.structured_jd.about_role}</span></div>
+                                {(j.match_breakdown.v2_meta.structured_jd.responsibilities || []).length > 0 && (
+                                  <div>
+                                    <strong className="text-[#E8D27D]">2. Responsibilities:</strong>
+                                    <ul className="list-disc list-inside text-[#A1A1AA] mt-0.5 space-y-0.5">
+                                      {j.match_breakdown.v2_meta.structured_jd.responsibilities.map((r: string, ri: number) => <li key={ri}>{r}</li>)}
+                                    </ul>
+                                  </div>
+                                )}
+                                <div><strong className="text-[#E8D27D]">3. Required skills:</strong> <span className="text-[#A1A1AA]">{(j.match_breakdown.v2_meta.structured_jd.required_skills || []).join(", ") || "See posting"}</span></div>
+                                {(j.match_breakdown.v2_meta.structured_jd.preferred_skills || []).length > 0 && (
+                                  <div><strong className="text-[#E8D27D]">4. Preferred skills:</strong> <span className="text-[#A1A1AA]">{j.match_breakdown.v2_meta.structured_jd.preferred_skills.join(", ")}</span></div>
+                                )}
+                                <div><strong className="text-[#E8D27D]">5. Experience &amp; eligibility:</strong> <span className="text-[#A1A1AA]">{j.match_breakdown.v2_meta.structured_jd.experience_and_eligibility}</span></div>
+                                <div><strong className="text-[#E8D27D]">6. Location &amp; work mode:</strong> <span className="text-[#A1A1AA]">{j.match_breakdown.v2_meta.structured_jd.location_and_work_mode}</span></div>
+                                <div><strong className="text-[#E8D27D]">7. Salary:</strong> <span className="text-[#A1A1AA]">{j.match_breakdown.v2_meta.structured_jd.salary}</span></div>
+                                <div><strong className="text-[#E8D27D]">8. Application instructions:</strong> <span className="text-[#A1A1AA] break-all">{j.match_breakdown.v2_meta.structured_jd.application_instructions}</span></div>
+                              </div>
+                            ) : (
+                              <p className="text-[#A1A1AA] whitespace-pre-wrap max-h-48 overflow-y-auto">{j.description}</p>
+                            )}
                           </div>
                         )}
                       </div>
@@ -2591,7 +2962,7 @@ export default function IndependentProjectChatWorkspace() {
       {/* Explicit Gmail Send Confirmation Modal */}
       {confirmSendDrafts.length > 0 && (
         <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4">
-          <div className="bg-[#141414] border border-[#292929] rounded-2xl max-w-md w-full p-5 space-y-4">
+          <div className="bg-[#141414] border border-[#292929] cp-surface-sheen cp-modal-enter rounded-2xl max-w-md w-full p-5 space-y-4">
             <div className="flex items-center gap-2 text-[#E8D27D] font-semibold text-sm">
               <ShieldCheck className="w-5 h-5" />
               <span>Confirm Sending Email via Gmail</span>
@@ -2614,7 +2985,7 @@ export default function IndependentProjectChatWorkspace() {
       {/* One-Click Assisted Application Ready Modal */}
       {activeApplyJob && (
         <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4">
-          <div className="bg-[#141414] border border-[#292929] rounded-2xl max-w-2xl w-full max-h-[88vh] overflow-y-auto p-5 space-y-4 text-xs">
+          <div className="bg-[#141414] border border-[#292929] cp-surface-sheen cp-modal-enter rounded-2xl max-w-2xl w-full max-h-[88vh] overflow-y-auto p-5 space-y-4 text-xs">
             <div className="flex items-start justify-between gap-2 border-b border-[#292929] pb-3">
               <div>
                 <h3 className="text-sm font-semibold text-[#F5F5F5]">

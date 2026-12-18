@@ -4,8 +4,8 @@ import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
-  Bot,
   Check,
+  Cpu,
   Edit3,
   LogOut,
   Menu,
@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch, clearAuthSession, getStoredUser, getToken } from "@/lib/api";
+import CareerPilotEmblem from "@/components/CareerPilotEmblem";
 
 export const ACTIVE_CONV_KEY = "cp_active_conversation_id";
 
@@ -95,9 +96,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
   if (!ready) {
     return (
-      <div className="min-h-screen bg-[#090909] flex items-center justify-center text-[#A1A1AA]">
+      <div className="min-h-screen bg-[#090909] cp-ambient-bg flex items-center justify-center text-[#A1A1AA]">
         <div className="flex items-center gap-3">
-          <Bot className="w-5 h-5 text-[#E8D27D]" />
+          <CareerPilotEmblem size="xs" active interactive={false} />
           <span className="text-sm">Loading CareerPilot AI...</span>
         </div>
       </div>
@@ -188,7 +189,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <div className="min-h-screen bg-[#090909] text-[#F5F5F5] flex overflow-x-hidden">
+    <div className="h-screen w-full bg-[#090909] text-[#F5F5F5] flex overflow-hidden">
       {mobileOpen && (
         <div
           className="fixed inset-0 bg-black/75 z-40 lg:hidden"
@@ -196,25 +197,23 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         />
       )}
 
-      {/* SIMPLE CHATGPT-INSPIRED SIDEBAR */}
+      {/* SIMPLE CHATGPT-INSPIRED FIXED SIDEBAR */}
       <aside
-        className={`fixed lg:sticky top-0 left-0 z-50 h-screen bg-[#0D0D0D] border-r border-[#292929] flex flex-col transition-all duration-200 shrink-0 ${
+        className={`fixed lg:static inset-y-0 left-0 z-50 h-screen bg-[#0D0D0D] border-r border-[#292929] flex flex-col transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] shrink-0 ${
           mobileOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
-        } ${sidebarCollapsed ? "lg:w-[64px]" : "w-68"}`}
+        } ${sidebarCollapsed ? "lg:w-[68px]" : "w-68"}`}
       >
         {/* Top Brand + New Chat */}
-        <div className="p-3 border-b border-[#292929] space-y-2.5">
+        <div className="p-3 border-b border-[#292929] space-y-2.5 shrink-0">
           <div className="flex items-center justify-between gap-2">
             <Link
               href="/"
               onClick={() => setMobileOpen(false)}
-              className="flex items-center gap-2.5 min-w-0"
+              className="flex items-center gap-2.5 min-w-0 group"
             >
-              <div className="w-8 h-8 rounded-lg bg-[#28230F] border border-[#E8D27D]/40 flex items-center justify-center shrink-0">
-                <Bot className="w-4 h-4 text-[#E8D27D]" />
-              </div>
+              <CareerPilotEmblem size="xs" interactive={false} />
               {!sidebarCollapsed && (
-                <span className="font-semibold text-sm text-[#F5F5F5] truncate">
+                <span className="font-semibold text-sm text-[#F5F5F5] group-hover:text-[#E8D27D] transition-colors truncate">
                   CareerPilot
                 </span>
               )}
@@ -243,7 +242,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           <button
             type="button"
             onClick={handleNewChat}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-[#191919] hover:bg-[#222222] border border-[#292929] hover:border-[#E8D27D]/45 text-xs font-medium text-[#F5F5F5] transition-colors cursor-pointer"
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-[#191919] hover:bg-[#222222] border border-[#292929] hover:border-[#E8D27D]/45 text-xs font-medium text-[#F5F5F5] transition-all duration-150 active:scale-[0.98] cursor-pointer"
             title="Start a new independent job search project"
           >
             <MessageSquarePlus className="w-4 h-4 text-[#E8D27D] shrink-0" />
@@ -267,7 +266,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </div>
 
         {/* Chat History List */}
-        <div className="flex-1 overflow-y-auto px-2.5 py-3 space-y-1">
+        <div className="flex-1 min-h-0 overflow-y-auto px-2.5 py-3 space-y-1">
           {!sidebarCollapsed && (
             <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#71717A]">
               Chat History
@@ -283,10 +282,10 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               return (
                 <div
                   key={c.id}
-                  className={`group flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-xs transition-colors ${
+                  className={`group flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-xs transition-all duration-150 ${
                     isActive
-                      ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/25"
-                      : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
+                      ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30 border-l-2 border-l-[#E8D27D] shadow-[inset_0_1px_0_rgba(240,223,160,0.08)]"
+                      : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919] hover:translate-x-0.5"
                   }`}
                 >
                   {sidebarCollapsed ? (
@@ -361,14 +360,27 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           )}
         </div>
 
-        {/* Bottom: Settings + Profile + Logout */}
-        <div className="p-2.5 border-t border-[#292929] space-y-1">
+        {/* Bottom: Agent Center + Settings + Profile + Logout */}
+        <div className="p-2.5 border-t border-[#292929] space-y-1 shrink-0">
+          <Link
+            href="/agents"
+            onClick={() => setMobileOpen(false)}
+            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all duration-150 ${
+              pathname === "/agents"
+                ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30"
+                : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
+            }`}
+          >
+            <Cpu className="w-4 h-4 shrink-0 text-[#E8D27D]/85" />
+            {!sidebarCollapsed && <span>Agent Center</span>}
+          </Link>
+
           <Link
             href="/settings"
             onClick={() => setMobileOpen(false)}
-            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all duration-150 ${
               pathname === "/settings"
-                ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/25"
+                ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30"
                 : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
             }`}
           >
@@ -379,9 +391,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           <Link
             href="/profile-analysis"
             onClick={() => setMobileOpen(false)}
-            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all duration-150 ${
               pathname === "/profile-analysis"
-                ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/25"
+                ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30"
                 : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
             }`}
           >
@@ -421,8 +433,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
       </aside>
 
       {/* MAIN WORKSPACE */}
-      <div className="flex-1 flex flex-col min-w-0 bg-[#101010]">
-        <header className="h-12 border-b border-[#292929] bg-[#0D0D0D]/95 backdrop-blur px-4 lg:px-6 flex items-center justify-between sticky top-0 z-30 lg:hidden">
+      <div className="flex-1 flex flex-col min-w-0 h-screen overflow-hidden bg-[#101010] cp-ambient-bg">
+        <header className="h-12 border-b border-[#292929] bg-[#0D0D0D]/95 backdrop-blur px-4 lg:px-6 flex items-center justify-between shrink-0 z-30 lg:hidden">
           <button
             type="button"
             onClick={() => setMobileOpen(true)}
@@ -442,15 +454,17 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           </button>
         </header>
 
-        <main className="flex-1 min-w-0 w-full max-w-5xl mx-auto px-4 lg:px-8 flex flex-col">
-          {children}
+        <main className="flex-1 min-h-0 min-w-0 overflow-y-auto w-full flex flex-col">
+          <div className="flex-1 min-h-0 w-full max-w-5xl mx-auto px-4 lg:px-8 flex flex-col">
+            {children}
+          </div>
         </main>
       </div>
 
       {/* Delete Chat Confirmation Modal */}
       {confirmDeleteId && (
         <div className="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4">
-          <div className="bg-[#141414] border border-[#292929] rounded-2xl max-w-sm w-full p-5 space-y-4">
+          <div className="bg-[#141414] border border-[#292929] cp-surface-sheen cp-modal-enter rounded-2xl max-w-sm w-full p-5 space-y-4">
             <h3 className="text-sm font-semibold text-[#F5F5F5]">Delete Conversation?</h3>
             <p className="text-xs text-[#A1A1AA] leading-relaxed">
               This removes this chat&apos;s messages and drafts. Shared uploaded resumes referenced by other chats remain safe.

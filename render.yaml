@@ -11,7 +11,11 @@ services:
         value: production
       - key: JWT_SECRET
         generateValue: true
+      - key: CRON_SECRET
+        generateValue: true
       - key: FRONTEND_URL
+        sync: false
+      - key: CORS_ORIGIN_REGEX
         sync: false
       - key: SUPABASE_URL
         sync: false

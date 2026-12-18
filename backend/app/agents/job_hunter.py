@@ -35,7 +35,7 @@ def _extract_skills_from_text(text: str) -> List[str]:
 
 
 def _extract_experience_from_text(text: str) -> str:
-    m = re.search(r"(\d+\s*[-–to]+\s*\d+\s*\+?\s*years?|\d+\+\s*years?|entry[\s\-]level|fresher|intern)", text, re.I)
+    m = re.search(r"\b(\d+\s*[-–to]+\s*\d+\s*\+?\s*years?|\d+\+\s*years?|entry[\s\-]level|freshers?|internships?|intern)\b", text, re.I)
     return m.group(0).strip() if m else ""
 
 
@@ -185,30 +185,45 @@ def classify_freshness(posted_date: str) -> Tuple[str, Optional[float]]:
 
 
 def analyze_experience_eligibility(title: str, desc: str, exp_req: str = "") -> Dict[str, Any]:
-    """Detects nuanced fresher eligibility vs mandatory experience without blind rejection."""
+    """Detects nuanced fresher eligibility vs mandatory experience without blind rejection or substring 'internal' false positives."""
+    t_low = (title or "").lower().strip()
     combo = f"{title} {exp_req} {desc[:2500]}".lower()
-    freshers_can_apply = any(
-        k in combo
+    senior_title = any(
+        re.search(r"\b" + re.escape(k) + r"\b", t_low)
         for k in (
-            "freshers can apply",
-            "fresher welcome",
-            "freshers are welcome",
-            "freshers eligible",
-            "open to freshers",
-            "new grad",
-            "graduate trainee",
-            "entry level",
-            "entry-level",
-            "0-1 year",
-            "0 - 1 year",
-            "0-2 year",
-            "0 - 2 year",
-            "0 to 1 year",
-            "0 to 2 year",
-            "associate",
-            "junior",
-            "intern",
+            "senior", "sr", "staff", "principal", "lead", "architect", "manager",
+            "deputy manager", "assistant manager", "director", "vp", "head",
+            "chief", "coo", "ceo", "cto", "partner",
         )
+    )
+    has_intern_word = bool(re.search(r"\bintern(?:ship|ships|s)?\b", combo))
+    has_intern_title = bool(re.search(r"\bintern(?:ship|ships)?\b", t_low))
+    has_intern_exp = bool(re.search(r"\bintern(?:ship|ships)?\b", (exp_req or "").lower()))
+
+    freshers_can_apply = (not senior_title) and (
+        any(
+            k in combo
+            for k in (
+                "freshers can apply",
+                "fresher welcome",
+                "freshers are welcome",
+                "freshers eligible",
+                "open to freshers",
+                "new grad",
+                "graduate trainee",
+                "entry level",
+                "entry-level",
+                "0-1 year",
+                "0 - 1 year",
+                "0-2 year",
+                "0 - 2 year",
+                "0 to 1 year",
+                "0 to 2 year",
+                "associate",
+                "junior",
+            )
+        )
+        or has_intern_word
     )
     intern_to_ft = any(k in combo for k in ("ppo", "internship to full-time", "intern-to-hire", "full-time conversion", "pre-placement offer"))
     training_provided = any(k in combo for k in ("training provided", "paid training", "mentorship program", "bootcamp"))
@@ -250,31 +265,30 @@ def analyze_experience_eligibility(title: str, desc: str, exp_req: str = "") -> 
             mandatory_years = val
             mandatory_str = f"{int(val)}+ years"
 
-    t_low = title.lower()
-    senior_title = any(
-        re.search(r"\b" + re.escape(k) + r"\b", t_low)
-        for k in ("senior", "sr", "staff", "principal", "lead", "architect", "manager", "director", "head")
-    )
-    if senior_title and not freshers_can_apply:
+    if senior_title and not has_intern_title:
         mandatory_years = max(mandatory_years, 3.0)
         if not mandatory_str:
             mandatory_str = "Senior / Leadership level (3+ years implied)"
 
-    if freshers_can_apply and mandatory_years <= 1.0:
+    if senior_title and not has_intern_title:
+        freshers_eligible = False
+    elif freshers_can_apply and mandatory_years <= 1.0:
         freshers_eligible = True
-    elif mandatory_years == 0.0 and any(k in t_low for k in ("intern", "trainee", "junior", "associate", "fresher", "graduate", "entry")):
+    elif mandatory_years == 0.0 and any(re.search(r"\b" + k + r"\b", t_low) for k in ("intern", "internship", "trainee", "junior", "associate", "fresher", "graduate", "entry")):
         freshers_eligible = True
     else:
         freshers_eligible = mandatory_years == 0.0 and not senior_title
 
-    zero_to_one_ok = freshers_eligible or mandatory_years <= 1.0
-    zero_to_two_ok = zero_to_one_ok or mandatory_years <= 2.0
+    zero_to_one_ok = freshers_eligible or (mandatory_years <= 1.0 and not senior_title)
+    zero_to_two_ok = zero_to_one_ok or (mandatory_years <= 2.0 and not senior_title)
 
-    # V3 9-tier Experience Eligibility Code
-    if "intern" in t_low or "intern" in (exp_req or "").lower():
-        elig_code = "INTERNSHIP_ELIGIBLE"
+    # V3 9-tier Experience Eligibility Code — enforce senior_title gate BEFORE internship classification
+    if senior_title and not has_intern_title:
+        elig_code = "EXPERIENCE_MANDATORY"
     elif mandatory_years >= 2.5 and not freshers_eligible:
         elig_code = "EXPERIENCE_MANDATORY"
+    elif has_intern_title or (has_intern_exp and not senior_title):
+        elig_code = "INTERNSHIP_ELIGIBLE"
     elif mandatory_years == 0.0 and ("0 year" in combo or "freshers can apply" in combo or "no experience" in combo):
         elig_code = "ZERO_EXPERIENCE"
     elif freshers_eligible and preferred_years:
@@ -304,6 +318,256 @@ def analyze_experience_eligibility(title: str, desc: str, exp_req: str = "") -> 
     }
 
 
+PRIORITY1_INDIA_CITIES = (
+    "bengaluru", "bangalore", "greater bengaluru", "noida", "greater noida",
+    "gurugram", "gurgaon", "delhi", "new delhi", "delhi ncr", "ncr",
+)
+PRIORITY2_INDIA_CITIES = (
+    "hyderabad", "pune", "mumbai", "navi mumbai", "thane", "chennai",
+    "jaipur", "ahmedabad", "kolkata", "kochi", "chandigarh", "indore",
+    "coimbatore", "trivandrum", "thiruvananthapuram", "bhubaneswar", "nagpur", "surat", "vadodara", "mohali",
+)
+
+
+def classify_india_eligibility(location: str, title: str = "", description: str = "", source: str = "") -> Dict[str, Any]:
+    """Hard Stage A country/eligibility classifier: distinguishes Indian cities, explicitly India-open Remote, and International-only."""
+    loc_low = (location or "").lower().strip()
+    combo = f"{location} {title} {description[:1500]}".lower()
+    src_low = (source or "").lower()
+
+    # Detect explicit US/Canada/UK/EU/International locks FIRST so "US-Remote" / "Remote in US" never leaks
+    explicit_intl_tokens = (
+        "us-remote", "us remote", "remote in us", "remote - us", "remote (us)", "us-based", "us only", "usa only",
+        "united states", "u.s. only", "u.s.-based", "us-nyc", "us-sf", "us-chicago", "us-atlanta", "us-seattle",
+        "remote in canada", "canada", "toronto", "vancouver", "north america", "americas", "latam",
+        "uk only", "united kingdom", "london", "ireland", "dublin", "eu only", "europe", "emea", "homeoffice",
+        "germany", "berlin", "munich", "france", "paris", "netherlands", "amsterdam", "spain", "italy", "poland", "warsaw",
+        "australia", "sydney", "melbourne", "south africa", "lebanon", "singapore only", "japan", "tokyo", "brazil", "mexico",
+        "indianapolis", "ohio", "new york", "san francisco", "california", "texas", "austin", "seattle", "boston", "chicago",
+        "palo alto", "mountain view", "menlo park", "florida", "virginia", "colorado", "michigan", "arizona", "north carolina",
+    )
+    us_state_pat = bool(re.search(r"(?:,\s*|us[-/])(?:al|ak|az|ar|ca|co|ct|de|fl|ga|hi|id|il|in|ia|ks|ky|la|me|md|ma|mi|mn|ms|mo|mt|ne|nv|nh|nj|nm|ny|nc|nd|oh|ok|or|pa|ri|sc|sd|tn|tx|ut|vt|va|wa|wv|wi|wy)\b", loc_low))
+    has_india_word = bool(re.search(r"(?<![a-z])india(?![a-z])", loc_low))
+    if (loc_low.endswith(", in") and "indianapolis" not in loc_low and "remote in" not in loc_low) or has_india_word:
+        us_state_pat = False
+
+    has_p1 = any(re.search(r"(?<![a-z])" + re.escape(c) + r"(?![a-z])", loc_low) for c in PRIORITY1_INDIA_CITIES)
+    has_p2 = any(re.search(r"(?<![a-z])" + re.escape(c) + r"(?![a-z])", loc_low) for c in PRIORITY2_INDIA_CITIES)
+    has_other_india = (
+        has_india_word
+        or src_low in ("naukri", "naukri.com", "internshala")
+        or any(k in combo for k in ("₹", "lpa", "inr ", "internshala.com", "naukri.com"))
+    )
+
+    has_intl_lock = (
+        us_state_pat
+        or bool(re.search(r"(?<![a-z])(?:usa|u\.s\.|u\.s\.a\.|uk)(?![a-z])", loc_low))
+        or any(tok in loc_low for tok in explicit_intl_tokens)
+        or any(m in combo for m in ("us only", "usa only", "authorized to work in the us", "work authorization in the united states", "must reside in the us", "must be located in the united states", "open to us-based", "uk only", "eu only", "eu citizen"))
+    )
+
+    # IMPORTANT: If location ends with a US state code (e.g. "Delhi, MI") without explicit "India", reject as US!
+    if (us_state_pat or bool(re.search(r"(?<![a-z])(?:usa|u\.s\.|u\.s\.a\.|uk)(?![a-z])", loc_low))) and not has_india_word:
+        has_p1 = False
+        has_p2 = False
+    if (has_p1 or has_p2 or has_other_india) and not (has_intl_lock and not (has_p1 or has_p2 or has_india_word)):
+        prio = 0 if has_p1 else (1 if has_p2 else 2)
+        return {
+            "is_india_job": True,
+            "is_remote_open_to_india": False,
+            "is_international_only": False,
+            "india_priority_rank": prio,
+            "eligibility_label": "India · Priority 1 City" if prio == 0 else ("India · Priority 2 City" if prio == 1 else "India"),
+        }
+
+    # Strict rule: A bare "Remote" without explicit Worldwide / Global / India eligibility is NOT assumed open to India!
+    explicit_global_loc = any(
+        g in loc_low
+        for g in ("worldwide", "anywhere in the world", "global remote", "remote - global", "open to india", "remote india", "work from anywhere")
+    ) or any(g in combo for g in ("worldwide", "anywhere in the world", "open to candidates in india", "remote (india)"))
+
+    if explicit_global_loc and not has_intl_lock:
+        return {
+            "is_india_job": False,
+            "is_remote_open_to_india": True,
+            "is_international_only": False,
+            "india_priority_rank": 3,
+            "eligibility_label": "Remote Open to India",
+        }
+
+    return {
+        "is_india_job": False,
+        "is_remote_open_to_india": False,
+        "is_international_only": True,
+        "india_priority_rank": 9,
+        "eligibility_label": "International / US / Non-India",
+    }
+
+
+NON_TECH_ROLE_KEYWORDS = (
+    "business operations", "business development", "account executive", "strategic account",
+    "account manager", "sales executive", "sales development", "sales manager", "inside sales",
+    "loan officer", "mortgage", "patient care", "customer care", "customer service", "customer support",
+    "telecaller", "people & operations", "operations specialist", "operations associate", "hr executive",
+    "human resources", "talent acquisition", "recruiter", "internal audit", "chartered accountant",
+    "payroll", "tax manager", "legal counsel", "chief operating officer", "deputy manager",
+    "geospatial consultant", "marketing manager", "content writer", "field sales", "relationship manager",
+    "territory account", "financial analyst", "finance systems", "functional sme",
+    "real estate", "workplace services", "solutions architect",
+    "forward deployed", "pre-sales", "presales",
+)
+
+
+def check_role_eligibility(title: str, description: str = "", target_roles: Optional[List[str]] = None) -> Tuple[bool, str]:
+    """Hard Stage A role/domain filter: removes Business Ops, Sales, Account, Support, and incompatible stacks unless requested."""
+    t_low = (title or "").lower().strip()
+    roles_low = " ".join(r.lower() for r in (target_roles or []))
+    wants_business = any(k in roles_low for k in ("business", "sales", "operations", "marketing", "hr", "finance", "support", "account", "product manager"))
+
+    if not wants_business:
+        for bad in NON_TECH_ROLE_KEYWORDS:
+            if bad in t_low:
+                return False, f"Unrelated non-technical role excluded ('{bad}' in title)."
+        # Reject mismatched core language titles (e.g. C#.Net, Dot Net, PHP WordPress, SAP ABAP) unless user actually targets them
+        if any(st in t_low for st in ("c#.net", ".net developer", "dot net developer", "dotnet developer", "sap abap", "salesforce developer", "ios developer", "android developer", "php developer", "wordpress")) and not any(k in roles_low for k in ("c#", ".net", "dot net", "dotnet", "sap", "salesforce", "ios", "android", "php")):
+            return False, f"Unrelated technology stack in title ({title})."
+    return True, ""
+
+
+def normalize_honest_source_status(raw_status: str, count: int = 0, message: str = "") -> str:
+    """Maps raw adapter statuses to honest user-visible status strings without false positives."""
+    rs = (raw_status or "").lower().strip()
+    msg_l = (message or "").lower()
+    if rs in ("rate_limited",) or "429" in msg_l or "999" in msg_l or "rate limit" in msg_l:
+        return "Rate limited"
+    if "login" in rs or "login required" in msg_l or "sign in" in msg_l:
+        return "Login required"
+    if rs in ("protected", "restricted", "browser_only") or "cloudflare" in msg_l or "captcha" in msg_l or "anti-bot" in msg_l or "403" in msg_l:
+        return "Access restricted"
+    if rs == "not_configured":
+        return "Not configured"
+    if rs in ("unavailable", "error"):
+        return "Temporarily unavailable"
+    if count > 0:
+        return "Successfully searched"
+    if rs in ("connected", "ok", "no_results"):
+        return "Successfully searched (0 matches)"
+    return "Temporarily unavailable"
+
+
+def clean_html_preserving_sections(html_or_text: str) -> str:
+    raw = (html_or_text or "").strip()
+    if not raw:
+        return ""
+    if "<" in raw and ">" in raw:
+        soup = BeautifulSoup(raw, "lxml")
+        for tag in soup(["script", "style", "noscript", "svg"]):
+            tag.decompose()
+        for li in soup.find_all("li"):
+            txt = li.get_text(" ", strip=True)
+            if txt:
+                li.replace_with(f"\n• {txt}")
+        for blk in soup.find_all(["h1", "h2", "h3", "h4", "p", "div", "section", "br"]):
+            if blk.name == "br":
+                blk.replace_with("\n")
+            else:
+                blk.insert_before("\n")
+                blk.insert_after("\n")
+        raw = soup.get_text(" ", strip=False)
+    # Deduplicate identical adjacent lines and collapse excess whitespace
+    lines = []
+    seen_recent = set()
+    for ln in raw.splitlines():
+        clean_ln = re.sub(r"\s+", " ", ln).strip()
+        if not clean_ln:
+            continue
+        low_ln = clean_ln.lower()
+        if low_ln in seen_recent and len(clean_ln) > 15:
+            continue
+        seen_recent.add(low_ln)
+        lines.append(clean_ln)
+    return "\n".join(lines)[:5500]
+
+
+def extract_structured_jd(
+    raw_text: str,
+    title: str = "",
+    company: str = "",
+    location: str = "",
+    work_mode: str = "",
+    salary: str = "",
+    exp_req: str = "",
+    application_url: str = "",
+    source: str = "",
+) -> Dict[str, Any]:
+    """Parses real source text into 8 factual sections. Never generates synthetic JD paragraphs."""
+    cleaned = clean_html_preserving_sections(raw_text)
+    lines = [l.strip() for l in cleaned.splitlines() if l.strip()]
+
+    resp_lines: List[str] = []
+    req_lines: List[str] = []
+    pref_lines: List[str] = []
+    about_lines: List[str] = []
+    edu_mentions: List[str] = []
+
+    section = "about"
+    for ln in lines:
+        low = ln.lower().rstrip(":")
+        if len(low) < 48 and any(k in low for k in ("responsibilit", "what you will do", "what you'll do", "key duties", "role overview", "day to day")):
+            section = "resp"
+            continue
+        if len(low) < 48 and any(k in low for k in ("preferred", "nice to have", "bonus", "good to have", "plus")):
+            section = "pref"
+            continue
+        if len(low) < 48 and any(k in low for k in ("requirement", "qualification", "what we look for", "who you are", "skills required", "must have", "eligibility")):
+            section = "req"
+            continue
+
+        if any(ek in low for ek in ("b.tech", "b.e", "mca", "bca", "bachelor", "master", "degree in", "computer science", "graduate", "cgpa")):
+            edu_mentions.append(ln.lstrip("•-* ").strip())
+
+        if section == "resp":
+            resp_lines.append(ln.lstrip("•-* ").strip())
+        elif section == "req":
+            req_lines.append(ln.lstrip("•-* ").strip())
+        elif section == "pref":
+            pref_lines.append(ln.lstrip("•-* ").strip())
+        else:
+            about_lines.append(ln)
+
+    # Fallback bullet extraction if no explicit headers were present
+    if not resp_lines:
+        for ln in lines:
+            if ln.startswith("•") and any(v in ln.lower() for v in ("build", "develop", "design", "maintain", "collaborate", "implement", "write", "debug", "test", "deploy")):
+                resp_lines.append(ln.lstrip("• ").strip())
+    if not req_lines:
+        for ln in lines:
+            if ln.startswith("•") and ln.lstrip("• ").strip() not in resp_lines:
+                req_lines.append(ln.lstrip("• ").strip())
+
+    skills_found = _extract_skills_from_text(f"{title} {cleaned}")
+    is_placeholder = (len(cleaned) < 95) or (cleaned.lower().startswith(f"{title.lower()} at {company.lower()}") and len(cleaned) < 200)
+    full_jd_available = (not is_placeholder) and (len(cleaned) >= 180 or bool(resp_lines and req_lines))
+
+    about_text = " ".join(about_lines[:6])[:900]
+    if not about_text:
+        about_text = cleaned[:700]
+
+    return {
+        "full_jd_available": full_jd_available,
+        "jd_notice": "" if full_jd_available else "Full job description unavailable — showing verified available details.",
+        "about_role": about_text,
+        "responsibilities": resp_lines[:8],
+        "required_skills": req_lines[:8] if req_lines else skills_found[:10],
+        "preferred_skills": pref_lines[:6],
+        "education_requirements": edu_mentions[:3],
+        "experience_and_eligibility": exp_req or _extract_experience_from_text(cleaned) or "See official job link",
+        "location_and_work_mode": f"{location or 'See posting'} ({work_mode or _infer_work_mode(cleaned, location)})",
+        "salary": salary or "Not disclosed",
+        "application_instructions": f"Apply directly via official {source or 'source'} listing: {application_url}",
+    }
+
+
 def classify_application_route_url(url: str, source: str = "", extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Classifies exact job application route rather than hiding behind generic career homepages."""
     raw = (url or "").strip()
@@ -330,11 +594,21 @@ def classify_application_route_url(url: str, source: str = "", extra: Optional[D
     return {"route_type": "External application page", "verified": True, "is_generic_homepage": False}
 
 
-async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    search_url = f"https://www.linkedin.com/jobs/search/?keywords={quote_plus(query)}&location={quote_plus(location)}"
+async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fresher_filter: bool = True) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    f_e = "&f_E=1%2C2" if fresher_filter else ""
+    loc_norm = (location or "").strip()
+    if loc_norm.lower() in ("delhi", "delhi ncr", "ncr", "new delhi"):
+        loc_norm = "Delhi, India"
+    elif loc_norm.lower() in ("bangalore", "bengaluru"):
+        loc_norm = "Bengaluru, Karnataka, India"
+    elif loc_norm.lower() in ("noida", "greater noida"):
+        loc_norm = "Noida, Uttar Pradesh, India"
+    elif loc_norm.lower() in ("gurugram", "gurgaon"):
+        loc_norm = "Gurugram, Haryana, India"
+    search_url = f"https://www.linkedin.com/jobs/search/?keywords={quote_plus(query)}&location={quote_plus(loc_norm)}{f_e}"
     api_url = (
         f"https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
-        f"?keywords={quote_plus(query)}&location={quote_plus(location)}&start=0"
+        f"?keywords={quote_plus(query)}&location={quote_plus(loc_norm)}{f_e}&start=0"
     )
     jobs: List[Dict[str, Any]] = []
     try:
@@ -385,8 +659,8 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15) -> T
                         "employment_type": "Full-time",
                     })
 
-            # Enrich top 8 LinkedIn jobs with full JD, direct ATS/external URL, Easy Apply check, and public poster/recruiter card
-            for j in jobs[:8]:
+            # Enrich up to 15 LinkedIn jobs concurrently-fast / clean with full accessible JD HTML
+            for j in jobs[:15]:
                 try:
                     m = re.search(r"-(\d+)/?$", j["application_url"])
                     if m:
@@ -396,7 +670,7 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15) -> T
                             dsoup = BeautifulSoup(dr.text, "lxml")
                             desc_el = dsoup.select_one(".show-more-less-html__markup") or dsoup.select_one(".description__text")
                             if desc_el:
-                                j["description"] = desc_el.get_text(" ", strip=True)[:3500]
+                                j["description"] = clean_html_preserving_sections(str(desc_el))[:4500]
                             apply_a = dsoup.select_one("a.apply-button") or dsoup.select_one("a[href*='apply']")
                             if apply_a and apply_a.get("href") and "linkedin.com" not in apply_a["href"].lower():
                                 ext_u = apply_a["href"].strip()
@@ -439,8 +713,11 @@ async def _fetch_remotive(query: str, limit: int = 12) -> Tuple[List[Dict[str, A
                 return [], {"source": "Remotive API", "status": "unavailable", "message": f"HTTP {resp.status_code}", "search_url": f"https://remotive.com/remote-jobs?search={quote_plus(query)}", "count": 0}
             data = resp.json()
         jobs = []
-        for item in data.get("jobs", [])[:limit]:
-            desc = BeautifulSoup(item.get("description", ""), "lxml").get_text(" ", strip=True)
+        for item in data.get("jobs", []):
+            title = item.get("title", "")
+            desc = clean_html_preserving_sections(item.get("description", ""))[:4500]
+            if not _matches_query_terms(query, title, desc[:500]):
+                continue
             jobs.append({
                 "title": item.get("title", ""),
                 "company": item.get("company_name", ""),
@@ -450,11 +727,13 @@ async def _fetch_remotive(query: str, limit: int = 12) -> Tuple[List[Dict[str, A
                 "posted_date": (item.get("publication_date") or "")[:10],
                 "source": "Remotive",
                 "application_url": item.get("url", ""),
-                "description": desc[:3500],
+                "description": desc,
                 "employment_type": (item.get("job_type") or "Full-time").replace("_", " ").title(),
                 "work_mode": "Remote",
                 "required_skills": item.get("tags") or _extract_skills_from_text(desc),
             })
+            if len(jobs) >= limit:
+                break
         return jobs, {"source": "Remotive", "status": "connected", "message": f"Fetched {len(jobs)} remote jobs.", "search_url": f"https://remotive.com/remote-jobs?search={quote_plus(query)}", "count": len(jobs)}
     except Exception as exc:
         return [], {"source": "Remotive", "status": "error", "message": str(exc), "search_url": "https://remotive.com", "count": 0}
@@ -551,52 +830,113 @@ async def _fetch_themuse(query: str, location: str, limit: int = 12) -> Tuple[Li
         return [], {"source": "The Muse / Company Pages", "status": "error", "message": str(exc), "search_url": "https://www.themuse.com/jobs", "count": 0}
 
 
-async def _fetch_internshala_public(query: str, location: str, limit: int = 8) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    slug = re.sub(r"[^a-z0-9]+", "-", query.lower()).strip("-") or "software-development"
-    url = f"https://internshala.com/jobs/{slug}-jobs/"
+def _internshala_slug(query: str) -> str:
+    low = (query or "").lower()
+    if "python" in low:
+        return "python"
+    if "full stack" in low or "fullstack" in low or "mern" in low:
+        return "full-stack-development"
+    if "backend" in low:
+        return "backend-development"
+    if "ai" in low or "ml" in low or "machine learning" in low or "data science" in low:
+        return "machine-learning"
+    if "software" in low:
+        return "software-development"
+    if "web" in low or "react" in low or "node" in low:
+        return "web-development"
+    return "software-development"
+
+
+async def _fetch_internshala_public(query: str, location: str, limit: int = 12) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    slug = _internshala_slug(query)
+    loc_low = (location or "").lower()
+    city_seg = ""
+    for city in ("bangalore", "bengaluru", "noida", "gurgaon", "gurugram", "delhi", "hyderabad", "pune", "mumbai", "chennai"):
+        if city in loc_low:
+            city_seg = "bangalore" if city == "bengaluru" else ("gurgaon" if city == "gurugram" else city)
+            break
+    urls = [
+        f"https://internshala.com/internships/{slug}-internship" + (f"-in-{city_seg}/" if city_seg else "/"),
+        f"https://internshala.com/jobs/{slug}-jobs" + (f"-in-{city_seg}/" if city_seg else "/"),
+    ]
+    if city_seg:
+        urls.append(f"https://internshala.com/internships/{slug}-internship/")
+    primary_url = urls[0]
+    jobs: List[Dict[str, Any]] = []
+    seen_hrefs = set()
     try:
-        async with httpx.AsyncClient(timeout=10.0, headers=HEADERS, follow_redirects=True) as client:
-            resp = await client.get(url)
-            if resp.status_code in (403, 429) or "cf-browser-verification" in resp.text.lower() or "captcha" in resp.text.lower():
+        async with httpx.AsyncClient(timeout=12.0, headers=HEADERS, follow_redirects=True) as client:
+            blocked = False
+            for u in urls:
+                resp = await client.get(u)
+                if resp.status_code in (403, 429) or "cf-browser-verification" in resp.text.lower() or "captcha" in resp.text.lower():
+                    blocked = True
+                    continue
+                if resp.status_code != 200:
+                    continue
+                soup = BeautifulSoup(resp.text, "lxml")
+                cards = soup.select(".individual_internship")
+                for c in cards:
+                    t_el = c.select_one("h3.job-internship-name a") or c.select_one("a.job-title-href")
+                    comp_el = c.select_one(".company-name") or c.select_one(".company_name")
+                    loc_el = c.select_one(".locations a") or c.select_one(".location_link") or c.select_one("#location_names")
+                    sal_el = c.select_one(".stipend")
+                    if not t_el:
+                        continue
+                    href = t_el.get("href", "")
+                    if href.startswith("/"):
+                        href = f"https://internshala.com{href}"
+                    clean_h = href.split("?")[0]
+                    if clean_h in seen_hrefs:
+                        continue
+                    seen_hrefs.add(clean_h)
+                    loc_txt = loc_el.get_text(" ", strip=True) if loc_el else (location or "India")
+                    title_txt = t_el.get_text(strip=True)
+                    comp_txt = comp_el.get_text(strip=True) if comp_el else "Indian Startup"
+                    is_intern = "/internship/" in clean_h.lower() or "intern" in title_txt.lower()
+                    jobs.append({
+                        "title": title_txt,
+                        "company": comp_txt,
+                        "location": "Remote (Work from Home, India)" if "work from home" in loc_txt.lower() else f"{loc_txt}, India" if "india" not in loc_txt.lower() else loc_txt,
+                        "salary": sal_el.get_text(" ", strip=True) if sal_el else "",
+                        "experience_required": "Fresher / Internship" if is_intern else "0-2 years / Fresher",
+                        "posted_date": "Recent",
+                        "source": "Internshala",
+                        "application_url": clean_h,
+                        "description": f"{title_txt} at {comp_txt} ({loc_txt}).",
+                        "employment_type": "Internship" if is_intern else "Full-time",
+                        "work_mode": "Remote" if "work from home" in loc_txt.lower() else "Onsite",
+                    })
+                    if len(jobs) >= limit:
+                        break
+                if len(jobs) >= limit:
+                    break
+
+            # Fetch real full job descriptions from Internshala detail pages for top 8 cards
+            for j in jobs[:8]:
+                try:
+                    dr = await client.get(j["application_url"])
+                    if dr.status_code == 200:
+                        dsoup = BeautifulSoup(dr.text, "lxml")
+                        det = dsoup.select_one(".internship_details") or dsoup.select_one(".text-container")
+                        if det:
+                            j["description"] = clean_html_preserving_sections(str(det))[:4500]
+                except Exception:
+                    pass
+
+            if not jobs and blocked:
                 return [], {
                     "source": "Internshala",
                     "status": "protected",
-                    "message": "Protected by anti-bot / Cloudflare check. Use direct link to browse.",
-                    "search_url": url,
+                    "message": "Protected by anti-bot / Cloudflare check. Open direct link.",
+                    "search_url": primary_url,
                     "count": 0,
                 }
-            if resp.status_code != 200:
-                return [], {"source": "Internshala", "status": "unavailable", "message": f"HTTP {resp.status_code}", "search_url": url, "count": 0}
-            soup = BeautifulSoup(resp.text, "lxml")
-            cards = soup.select(".individual_internship")
-            jobs = []
-            for c in cards[:limit]:
-                t_el = c.select_one("h3.job-internship-name a") or c.select_one("a.job-title-href")
-                comp_el = c.select_one(".company-name") or c.select_one(".company_name")
-                loc_el = c.select_one(".locations a") or c.select_one("#location_names")
-                sal_el = c.select_one(".stipend")
-                if not t_el:
-                    continue
-                href = t_el.get("href", "")
-                if href.startswith("/"):
-                    href = f"https://internshala.com{href}"
-                jobs.append({
-                    "title": t_el.get_text(strip=True),
-                    "company": comp_el.get_text(strip=True) if comp_el else "Company",
-                    "location": loc_el.get_text(strip=True) if loc_el else location or "India",
-                    "salary": sal_el.get_text(strip=True) if sal_el else "",
-                    "experience_required": "Entry / Internship",
-                    "posted_date": "Recent",
-                    "source": "Internshala",
-                    "application_url": href,
-                    "description": f"{t_el.get_text(strip=True)} at {comp_el.get_text(strip=True) if comp_el else ''}.",
-                    "employment_type": "Full-time / Internship",
-                })
-            status = "connected" if jobs else "protected"
-            msg = f"Fetched {len(jobs)} jobs." if jobs else "Dynamic JS/anti-bot rendering on Internshala; open link directly."
-            return jobs, {"source": "Internshala", "status": status, "message": msg, "search_url": url, "count": len(jobs)}
+            status = "connected" if jobs else "no_results"
+            msg = f"Fetched {len(jobs)} verified Indian listings." if jobs else "No matching Indian listings on Internshala for this query."
+            return jobs, {"source": "Internshala", "status": status, "message": msg, "search_url": primary_url, "count": len(jobs)}
     except Exception as exc:
-        return [], {"source": "Internshala", "status": "error", "message": str(exc), "search_url": url, "count": 0}
+        return [], {"source": "Internshala", "status": "error", "message": str(exc), "search_url": primary_url, "count": 0}
 
 
 async def _check_respectful_platform(name: str, search_url: str, probe_url: Optional[str] = None) -> Dict[str, Any]:
@@ -675,10 +1015,24 @@ async def _fetch_himalayas(query: str, location: str, limit: int = 10) -> Tuple[
         return [], {"source": "Himalayas", "status": "error", "message": str(exc), "search_url": "https://himalayas.app/jobs", "count": 0}
 
 
+def _matches_query_terms(query: str, title: str, desc_head: str = "") -> bool:
+    tokens = [t.lower() for t in re.split(r"[\s,/]+", query) if len(t) > 1]
+    if not tokens:
+        return True
+    hay = f"{title} {desc_head}".lower()
+    # Prevent non-tech corporate/audit/sales titles from matching generic "intern"/"engineer" substrings
+    title_low = (title or "").lower()
+    if any(bad in title_low for bad in ("internal audit", "chartered accountant", "tax", "payroll", "account executive", "sales executive", "business development", "telecaller")) and not any(k in query.lower() for k in ("audit", "finance", "sales", "tax")):
+        return False
+    specific = [t for t in tokens if t not in ("intern", "junior", "fresher", "entry", "level", "developer", "engineer")]
+    check_terms = specific or tokens
+    return any(re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", hay) for t in check_terms)
+
+
 async def _fetch_greenhouse_boards(query: str, location: str, limit: int = 8) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Queries public Greenhouse JSON boards for real company career openings."""
-    boards = ["stripe", "databricks", "figma", "razorpay", "postman", "groww", "cloudflare", "anthropic"]
-    q_terms = [t.lower() for t in re.split(r"[\s,/]+", query) if len(t) > 1]
+    # Primary India ATS boards first (Razorpay, Groww, Postman, BrowserStack, Stripe, Databricks, Cloudflare), then fallbacks
+    boards = ["razorpay", "groww", "postman", "browserstack", "stripe", "databricks", "cloudflare"]
     loc_low = location.lower().strip()
     jobs: List[Dict[str, Any]] = []
     try:
@@ -693,10 +1047,14 @@ async def _fetch_greenhouse_boards(query: str, location: str, limit: int = 8) ->
             for item in r.json().get("jobs", []):
                 title = item.get("title", "")
                 loc_name = (item.get("location") or {}).get("name", "")
-                desc = BeautifulSoup(item.get("content", ""), "lxml").get_text(" ", strip=True)
-                if q_terms and not any(t in f"{title} {desc[:400]}".lower() for t in q_terms):
+                desc = clean_html_preserving_sections(item.get("content", ""))[:4500]
+                if not _matches_query_terms(query, title, desc[:400]):
                     continue
-                if loc_low and loc_low not in ("anywhere", "all") and loc_low not in loc_name.lower() and "remote" not in loc_name.lower():
+                loc_elig = classify_india_eligibility(loc_name, title, desc, "Greenhouse Career Page")
+                wants_ind = not any(k in loc_low for k in ("usa", "united states", "uk", "europe", "canada", "international"))
+                if wants_ind and loc_elig["is_international_only"]:
+                    continue
+                if loc_low and loc_low not in ("anywhere", "all", "india", "remote") and loc_low not in loc_name.lower() and not loc_elig["is_india_job"]:
                     continue
                 jobs.append({
                     "title": title,
@@ -861,10 +1219,9 @@ async def _fetch_jobicy(query: str, location: str, limit: int = 15) -> Tuple[Lis
         jobs: List[Dict[str, Any]] = []
         for item in data.get("jobs") or []:
             title = item.get("jobTitle") or ""
-            desc = BeautifulSoup(item.get("jobDescription") or item.get("jobExcerpt") or "", "lxml").get_text(" ", strip=True)
+            desc = clean_html_preserving_sections(item.get("jobDescription") or item.get("jobExcerpt") or "")[:4500]
             lvl = item.get("jobLevel") or ""
-            hay = f"{title} {desc[:500]}".lower()
-            if q_terms and not any(t in hay for t in q_terms):
+            if not _matches_query_terms(query, title, desc[:500]):
                 continue
             jobs.append({
                 "title": title,
@@ -875,7 +1232,7 @@ async def _fetch_jobicy(query: str, location: str, limit: int = 15) -> Tuple[Lis
                 "posted_date": (item.get("pubDate") or "")[:10],
                 "source": "Jobicy",
                 "application_url": item.get("url") or "",
-                "description": desc[:3500],
+                "description": desc,
                 "employment_type": ", ".join(item.get("jobType") or ["Full-time"]) if isinstance(item.get("jobType"), list) else str(item.get("jobType") or "Full-time"),
                 "work_mode": "Remote",
                 "required_skills": _extract_skills_from_text(f"{title} {desc}"),
@@ -903,8 +1260,8 @@ async def _fetch_remoteok(query: str, limit: int = 15) -> Tuple[List[Dict[str, A
                 continue
             title = item.get("position") or ""
             tags = " ".join(item.get("tags") or [])
-            desc = BeautifulSoup(item.get("description") or "", "lxml").get_text(" ", strip=True)
-            if q_terms and not any(t in f"{title} {tags} {desc[:400]}".lower() for t in q_terms):
+            desc = clean_html_preserving_sections(item.get("description") or "")[:4500]
+            if not _matches_query_terms(query, title, f"{tags} {desc[:400]}"):
                 continue
             app_u = item.get("apply_url") or item.get("url") or ""
             if app_u and not app_u.startswith("http"):
@@ -930,27 +1287,40 @@ async def _fetch_remoteok(query: str, limit: int = 15) -> Tuple[List[Dict[str, A
         return [], {"source": "RemoteOK", "status": "error", "message": str(exc), "search_url": "https://remoteok.com", "count": 0}
 
 
-async def _gather_boards(query: str, loc: str, limit: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    per_board = max(15, min(35, limit))
+def _with_honest_status(st: Dict[str, Any]) -> Dict[str, Any]:
+    raw_st = st.get("status", "")
+    cnt = int(st.get("count", 0) or 0)
+    msg = st.get("message", "")
+    out = dict(st)
+    out["raw_status"] = raw_st
+    out["status"] = normalize_honest_source_status(raw_st, cnt, msg)
+    return out
+
+
+async def _gather_primary_india_boards(
+    query: str,
+    loc: str,
+    limit: int,
+    include_internships: bool = False,
+    fresher_filter: bool = True,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Primary India-focused sources: LinkedIn Jobs, Internshala, and accessible Indian company ATS pages."""
+    per_board = max(12, min(30, limit))
+    search_loc = loc.strip() or "India"
     tasks = [
-        _fetch_linkedin_guest(query, loc, limit=per_board),
-        _fetch_remotive(query, limit=per_board),
-        _fetch_arbeitnow(query, loc, limit=per_board),
-        _fetch_jobicy(query, loc, limit=min(20, per_board)),
-        _fetch_remoteok(query, limit=min(20, per_board)),
-        _fetch_himalayas(query, loc, limit=per_board),
-        _fetch_greenhouse_boards(query, loc, limit=min(25, per_board)),
-        _fetch_lever_boards(query, loc, limit=min(20, per_board)),
-        _fetch_themuse(query, loc, limit=per_board),
-        _fetch_company_ats_pages(query, loc, limit=min(15, per_board)),
-        _fetch_internshala_public(query, loc, limit=min(15, per_board)),
+        _fetch_linkedin_guest(query, search_loc, limit=per_board, fresher_filter=fresher_filter),
+        _fetch_internshala_public(query, search_loc, limit=min(18, per_board)),
+        _fetch_greenhouse_boards(query, search_loc, limit=min(25, per_board)),
+        _fetch_company_ats_pages(query, search_loc, limit=min(15, per_board)),
     ]
+    if include_internships and "intern" not in query.lower():
+        tasks.append(_fetch_linkedin_guest(f"{query} Intern", search_loc, limit=min(12, per_board), fresher_filter=True))
     results = await asyncio.gather(*tasks)
     per_source_lists: List[List[Dict[str, Any]]] = []
     statuses: List[Dict[str, Any]] = []
     for j_list, st in results:
         per_source_lists.append(j_list)
-        statuses.append(st)
+        statuses.append(_with_honest_status(st))
     interleaved: List[Dict[str, Any]] = []
     max_len = max((len(lst) for lst in per_source_lists), default=0)
     for i in range(max_len):
@@ -958,6 +1328,29 @@ async def _gather_boards(query: str, loc: str, limit: int) -> Tuple[List[Dict[st
             if i < len(lst):
                 interleaved.append(lst[i])
     return interleaved, statuses
+
+
+async def _gather_remote_india_fallback(query: str, loc: str, limit: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Optional secondary remote fallback boards (used only when primary India results are low or remote-open-to-India requested)."""
+    per_board = max(10, min(18, limit))
+    results = await asyncio.gather(
+        _fetch_remotive(query, limit=per_board),
+        _fetch_arbeitnow(query, loc or "India", limit=per_board),
+        _fetch_jobicy(query, loc or "India", limit=min(15, per_board)),
+        _fetch_remoteok(query, limit=min(15, per_board)),
+    )
+    all_items: List[Dict[str, Any]] = []
+    statuses: List[Dict[str, Any]] = []
+    for j_list, st in results:
+        for it in j_list:
+            it["is_fallback_board"] = True
+        all_items.extend(j_list)
+        statuses.append(_with_honest_status({**st, "message": f"[Fallback Remote] {st.get('message', '')}"}))
+    return all_items, statuses
+
+
+async def _gather_boards(query: str, loc: str, limit: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    return await _gather_primary_india_boards(query, loc, limit)
 
 
 async def run_job_hunter(
@@ -968,66 +1361,114 @@ async def run_job_hunter(
     experience_level: str = "",
     work_mode: str = "",
     employment_type: str = "",
-    limit: int = 25,
+    limit: int = 20,
     conversation_id: Optional[str] = None,
     exclude_companies: Optional[List[str]] = None,
     posted_within_days: Optional[int] = None,
 ) -> Dict[str, Any]:
-    target_limit = max(1, min(60, int(limit or 25)))
+    target_limit = max(1, min(60, int(limit or 20)))
     prefs = db.select_one("job_preferences", user_id=user_id) or {}
     profile = db.select_one("profiles", id=user_id) or {}
     conv = db.get_conversation(user_id, conversation_id) if conversation_id else None
     if conv and conv.get("preferences"):
         prefs = {**prefs, **conv["preferences"]}
 
-    eff_role = role.strip() or ", ".join(prefs.get("target_roles") or []) or profile.get("headline") or "Python Software Developer"
+    target_roles_list = [r.strip() for r in (prefs.get("target_roles") or []) if r and r.strip()]
+    eff_role = role.strip() or (target_roles_list[0] if target_roles_list else "") or profile.get("headline") or "Python Developer"
     eff_skills = skills or prefs.get("skills") or profile.get("skills") or []
     eff_location = location.strip() or ", ".join(prefs.get("preferred_locations") or []) or profile.get("location") or "India"
     eff_exp = experience_level.strip() or prefs.get("experience_level") or "fresher"
 
-    query = eff_role
-    if eff_skills and len(query.split()) <= 2:
-        query = f"{eff_role} {' '.join(eff_skills[:2])}".strip()
+    loc_low = eff_location.lower()
+    explicit_intl = any(k in loc_low for k in ("usa", "united states", "us only", "uk", "united kingdom", "europe", "germany", "canada", "australia", "international", "global only"))
+    wants_india = (not explicit_intl) and (
+        "india" in loc_low
+        or "remote" in loc_low
+        or any(c in loc_low for c in (*PRIORITY1_INDIA_CITIES, *PRIORITY2_INDIA_CITIES))
+        or not eff_location.strip()
+    )
+    wants_remote_explicit = "remote" in loc_low or work_mode.lower() == "remote"
+    eff_exp_low = eff_exp.lower()
+    wants_senior = any(k in eff_exp_low for k in ("senior", "5+", "4+", "3+", "lead", "experienced (3"))
+    wants_fresher = (not wants_senior) or any(k in eff_exp_low for k in ("fresher", "entry", "0", "1", "2", "graduate", "trainee", "intern", "junior"))
+
+    # Keep search query sharp and role-focused (avoid stuffing generic tokens that blur LinkedIn/Internshala matches)
+    query = eff_role.strip()
+    search_city = "India"
+    for p1 in ("Bengaluru", "Bangalore", "Noida", "Gurugram", "Gurgaon", "Delhi NCR", "Delhi", "Hyderabad", "Pune", "Mumbai", "Chennai"):
+        if p1.lower() in loc_low:
+            search_city = p1
+            break
 
     q_enc = quote_plus(query)
-    loc_enc = quote_plus(eff_location or "India")
+    loc_enc = quote_plus(search_city)
     naukri_slug = re.sub(r"[^a-z0-9]+", "-", query.lower()).strip("-")
 
+    # Honest checks on primary Indian portals (Naukri login/JS, Indeed/Wellfound/Foundit/Cutshort restrictions)
     platform_checks = [
-        _check_respectful_platform("Indeed", f"https://www.indeed.com/jobs?q={q_enc}&l={loc_enc}"),
         _check_respectful_platform("Naukri.com", f"https://www.naukri.com/{naukri_slug}-jobs"),
+        _check_respectful_platform("Indeed", f"https://www.indeed.com/jobs?q={q_enc}&l={loc_enc}"),
         _check_respectful_platform("Wellfound", f"https://wellfound.com/jobs?q={q_enc}"),
         _check_respectful_platform("Foundit", f"https://www.foundit.in/srp/results?query={q_enc}&locations={loc_enc}"),
         _check_respectful_platform("Cutshort", f"https://cutshort.io/jobs/{naukri_slug}-jobs"),
     ]
 
+    # Step 1: Exact role + India/Priority City + fresher level on Primary Indian sources (LinkedIn, Internshala, Indian Company Pages)
     (raw_jobs, source_statuses), check_statuses = await asyncio.gather(
-        _gather_boards(query, eff_location, target_limit + 25),
+        _gather_primary_india_boards(query, search_city if wants_india else eff_location, target_limit + 15, include_internships=wants_fresher, fresher_filter=wants_fresher),
         asyncio.gather(*platform_checks),
     )
     for item in raw_jobs:
         item["is_similar_role"] = False
-    source_statuses.extend(check_statuses)
+    source_statuses.extend(_with_honest_status(cs) for cs in check_statuses)
 
-    # Adaptive expansion pass ONLY if primary unique count looks small
+    def _count_eligible_stage_a(items: List[Dict[str, Any]]) -> int:
+        cnt = 0
+        for it in items:
+            reg = classify_india_eligibility(it.get("location", ""), it.get("title", ""), it.get("description", ""), it.get("source", ""))
+            if wants_india and reg["is_international_only"]:
+                continue
+            r_ok, _ = check_role_eligibility(it.get("title", ""), it.get("description", ""), [eff_role, *target_roles_list])
+            if not r_ok:
+                continue
+            cnt += 1
+        return cnt
+
     expansion_note = ""
-    if len(raw_jobs) < target_limit + 10:
+    # Step 2: Expand to all-India or related technical India roles ONLY if Stage-A eligible count < target_limit
+    india_viable = _count_eligible_stage_a(raw_jobs)
+    if wants_india and search_city != "India" and india_viable < target_limit:
+        all_in_items, all_in_sts = await _gather_primary_india_boards(query, "India", target_limit, include_internships=wants_fresher, fresher_filter=wants_fresher)
+        for item in all_in_items:
+            item["is_similar_role"] = False
+        raw_jobs.extend(all_in_items)
+        india_viable = _count_eligible_stage_a(raw_jobs)
+
+    if india_viable < target_limit:
         expanded_roles = _expand_related_roles(eff_role)
         extra_jobs: List[Dict[str, Any]] = []
         for alt_role in expanded_roles:
-            if len(raw_jobs) + len(extra_jobs) >= target_limit + 30:
+            if india_viable + _count_eligible_stage_a(extra_jobs) >= target_limit + 5:
                 break
-            alt_items, _ = await _gather_boards(alt_role, eff_location or "Remote", target_limit)
+            alt_items, _ = await _gather_primary_india_boards(alt_role, search_city if wants_india else eff_location, target_limit, include_internships=wants_fresher, fresher_filter=wants_fresher)
             for item in alt_items:
                 item["is_similar_role"] = True
                 item["expansion_role"] = alt_role
             extra_jobs.extend(alt_items)
         if extra_jobs:
             raw_jobs.extend(extra_jobs)
-            expansion_note = (
-                f"Expanded search to closely related titles ({', '.join(expanded_roles)}) "
-                f"to bring more unique opportunities."
-            )
+            expansion_note = f"Expanded to related technical India roles ({', '.join(expanded_roles)}) cleanly separated."
+
+    # Step 4: Remote jobs EXPLICITLY open to India (only if explicitly remote-requested or India primary count < target_limit)
+    india_viable = _count_eligible_stage_a(raw_jobs)
+    if (wants_remote_explicit or india_viable < target_limit):
+        fb_items, fb_statuses = await _gather_remote_india_fallback(query, eff_location, target_limit)
+        source_statuses.extend(fb_statuses)
+        for item in fb_items:
+            item["is_similar_role"] = False
+        raw_jobs.extend(fb_items)
+        if fb_items:
+            expansion_note = (expansion_note + " Filtered secondary remote boards strictly to India-open / Worldwide postings.").strip()
 
     # Build strict conversation-level deduplication sets so prior results NEVER repeat in this chat
     all_user_jobs = db.select_all("jobs", user_id=user_id)
@@ -1049,7 +1490,7 @@ async def run_job_hunter(
     search_session_id = hashlib.sha256(f"{user_id}|{utc_now()}".encode("utf-8")).hexdigest()[:12]
     now_iso = utc_now()
 
-    # Load existing HR Radar posts & contacts for Priority 5/9 bidirectional Job <-> HR linking
+    # Load existing HR Radar posts & contacts for bidirectional Job <-> HR linking
     hr_rows = [r for r in db.select_all("saved_searches", user_id=user_id) if r.get("query") == "__HR_RADAR__"]
     hr_by_company: Dict[str, Dict[str, Any]] = {}
     for hr in hr_rows:
@@ -1073,18 +1514,19 @@ async def run_job_hunter(
     exact_count = 0
     relaxed_count = 0
     unique_by_source: Dict[str, int] = {}
+    rej_loc_by_source: Dict[str, int] = {}
+    rej_role_by_source: Dict[str, int] = {}
 
-    def _sort_freshness_key(it: Dict[str, Any]) -> Tuple[int, float]:
+    def _sort_priority_key(it: Dict[str, Any]) -> Tuple[int, int, int, float]:
+        reg = classify_india_eligibility(it.get("location", ""), it.get("title", ""), it.get("description", ""), it.get("source", ""))
+        prio_rank = reg.get("india_priority_rank", 9)
+        sim_rank = 1 if it.get("is_similar_role") else 0
         _, hrs = classify_freshness(it.get("posted_date", ""))
-        if hrs is None:
-            return (1, 999999.0)
-        return (0, hrs)
+        return (prio_rank, sim_rank, 0 if hrs is not None else 1, hrs if hrs is not None else 999999.0)
 
-    raw_jobs.sort(key=_sort_freshness_key)
+    raw_jobs.sort(key=_sort_priority_key)
 
-    eff_exp_low = eff_exp.lower()
-    wants_senior = any(k in eff_exp_low for k in ("senior", "5+", "4+", "3+", "lead", "experienced (3"))
-    wants_fresher = (not wants_senior) or any(k in eff_exp_low for k in ("fresher", "entry", "0", "1", "2", "graduate", "trainee", "intern", "junior"))
+    role_filter_pool = list(dict.fromkeys([eff_role, *target_roles_list]))
 
     for item in raw_jobs:
         if len(saved_jobs) >= target_limit:
@@ -1094,28 +1536,53 @@ async def run_job_hunter(
         app_url = item.get("application_url", "").strip()
         loc_val = item.get("location") or eff_location or "Not specified"
         desc = item.get("description", "")
+        src_name = item.get("source", "Public Board")
         if not title or not app_url:
             continue
         if _check_expired(f"{title} {desc}"):
-            excluded_jobs.append({"title": title, "company": company, "source": item.get("source", ""), "reason": "Listing marked expired/closed."})
+            excluded_jobs.append({"title": title, "company": company, "source": src_name, "reason": "Listing marked expired/closed."})
+            rej_role_by_source[src_name] = rej_role_by_source.get(src_name, 0) + 1
             continue
         if company.lower() in excl_comp_set:
-            excluded_jobs.append({"title": title, "company": company, "source": item.get("source", ""), "reason": "Company already shown in this conversation."})
-            continue
-        w_mode = item.get("work_mode") or _infer_work_mode(desc, loc_val)
-        if work_mode.lower() == "remote" and w_mode.lower() != "remote" and "remote" not in loc_val.lower():
-            excluded_jobs.append({"title": title, "company": company, "source": item.get("source", ""), "reason": f"Work mode mismatch (requested Remote, job is {w_mode})."})
-            continue
-        if posted_within_days and not _is_within_days(item.get("posted_date", ""), posted_within_days):
-            excluded_jobs.append({"title": title, "company": company, "source": item.get("source", ""), "reason": f"Posted older than requested {posted_within_days} day window."})
+            excluded_jobs.append({"title": title, "company": company, "source": src_name, "reason": "Company already shown in this conversation."})
             continue
 
-        elig = analyze_experience_eligibility(title, desc, item.get("experience_required", ""))
-        if wants_fresher and (elig["eligibility_code"] in ("EXPERIENCE_MANDATORY", "NOT_ELIGIBLE") or (elig["min_years_required"] >= 2.5 and not elig["freshers_eligible"])):
+        # STAGE A.1: Hard India geographic / remote-open-to-India filter
+        india_elig = classify_india_eligibility(loc_val, title, desc, src_name)
+        if wants_india and india_elig["is_international_only"]:
+            rej_loc_by_source[src_name] = rej_loc_by_source.get(src_name, 0) + 1
             excluded_jobs.append({
                 "title": title,
                 "company": company,
-                "source": item.get("source", ""),
+                "source": src_name,
+                "reason": f"Rejected by India filter ({loc_val} is outside India / US-locked / not explicitly open to India).",
+            })
+            continue
+
+        w_mode = item.get("work_mode") or _infer_work_mode(desc, loc_val)
+        if work_mode.lower() == "remote" and w_mode.lower() != "remote" and "remote" not in loc_val.lower():
+            rej_loc_by_source[src_name] = rej_loc_by_source.get(src_name, 0) + 1
+            excluded_jobs.append({"title": title, "company": company, "source": src_name, "reason": f"Work mode mismatch (requested Remote, job is {w_mode})."})
+            continue
+        if posted_within_days and not _is_within_days(item.get("posted_date", ""), posted_within_days):
+            excluded_jobs.append({"title": title, "company": company, "source": src_name, "reason": f"Posted older than requested {posted_within_days} day window."})
+            continue
+
+        # STAGE A.2: Hard target role / non-technical business & sales filter
+        role_ok, role_reason = check_role_eligibility(title, desc, role_filter_pool)
+        if not role_ok:
+            rej_role_by_source[src_name] = rej_role_by_source.get(src_name, 0) + 1
+            excluded_jobs.append({"title": title, "company": company, "source": src_name, "reason": role_reason})
+            continue
+
+        # STAGE A.3: Hard fresher / senior experience eligibility gate
+        elig = analyze_experience_eligibility(title, desc, item.get("experience_required", ""))
+        if wants_fresher and (elig["eligibility_code"] in ("EXPERIENCE_MANDATORY", "NOT_ELIGIBLE") or (elig["min_years_required"] >= 2.5 and not elig["freshers_eligible"])):
+            rej_role_by_source[src_name] = rej_role_by_source.get(src_name, 0) + 1
+            excluded_jobs.append({
+                "title": title,
+                "company": company,
+                "source": src_name,
                 "eligibility_code": elig["eligibility_code"],
                 "reason": f"Mandatory experience gate ({elig['eligibility_code']}: {elig['mandatory_experience'] or '3+ years'}; freshers not eligible).",
             })
@@ -1135,7 +1602,7 @@ async def run_job_hunter(
 
         if item.get("is_similar_role"):
             relaxed_count += 1
-            desc_prefix = f"[Similar / Relaxed Match via '{item.get('expansion_role')}'] "
+            desc_prefix = f"[Similar / Related Role: '{item.get('expansion_role')}']\n"
             if not desc.startswith("[Similar"):
                 desc = desc_prefix + desc
         else:
@@ -1144,11 +1611,25 @@ async def run_job_hunter(
         req_skills = item.get("required_skills") or _extract_skills_from_text(f"{title} {desc}")
         exp_req = item.get("experience_required") or _extract_experience_from_text(desc) or eff_exp
         ext_id = _make_external_id(title, company, app_url)
-        src_name = item.get("source", "Public Board")
         unique_by_source[src_name] = unique_by_source.get(src_name, 0) + 1
 
         fresh_bucket, age_hours = classify_freshness(item.get("posted_date", ""))
         route_meta = classify_application_route_url(app_url, src_name, item)
+        structured_jd = extract_structured_jd(
+            desc,
+            title=title,
+            company=company,
+            location=loc_val,
+            work_mode=w_mode,
+            salary=item.get("salary") or "",
+            exp_req=exp_req,
+            application_url=_canonical_url(app_url) or app_url,
+            source=src_name,
+        )
+        formatted_desc = clean_html_preserving_sections(desc)
+        if not structured_jd["full_jd_available"] and "Full job description unavailable" not in formatted_desc:
+            formatted_desc = f"{structured_jd['jd_notice']}\n\n{formatted_desc}".strip()
+
         existing_rec = db.select_one("jobs", user_id=user_id, external_id=ext_id)
         is_reposted = bool(existing_rec and existing_rec.get("posted_date") and item.get("posted_date") and existing_rec.get("posted_date") != item.get("posted_date"))
 
@@ -1166,13 +1647,18 @@ async def run_job_hunter(
             "posted_age_hours": age_hours,
             "eligibility": elig,
             "eligibility_code": elig["eligibility_code"],
+            "india_eligibility": india_elig,
+            "is_similar_role": bool(item.get("is_similar_role")),
+            "structured_jd": structured_jd,
+            "full_jd_available": structured_jd["full_jd_available"],
+            "jd_notice": structured_jd["jd_notice"],
             "application_route": route_meta,
             "discovered_recruiter": item.get("discovered_recruiter"),
             "linked_hr_post_id": matched_hr.get("id", "") if matched_hr else "",
             "linked_hr_author": matched_hr.get("author_name", "") if matched_hr else "",
             "linked_hr_url": (matched_hr.get("post_url") or matched_hr.get("linkedin_profile_url") or "") if matched_hr else "",
             "is_reposted": is_reposted,
-            "data_confidence": "High" if src_name in ("Greenhouse Career Page", "Lever", "Remotive", "Arbeitnow", "Himalayas", "Jobicy", "RemoteOK") else "Medium",
+            "data_confidence": "High" if src_name in ("Greenhouse Career Page", "Lever", "LinkedIn Jobs", "Internshala", "Remotive", "Arbeitnow") else "Medium",
             "last_verified_at": now_iso,
         }
 
@@ -1189,7 +1675,7 @@ async def run_job_hunter(
             "posted_date": item.get("posted_date") or "",
             "source": src_name,
             "application_url": _canonical_url(app_url) or app_url,
-            "description": desc,
+            "description": formatted_desc,
             "required_skills": req_skills,
             "is_duplicate": False,
             "is_expired": False,
@@ -1213,7 +1699,6 @@ async def run_job_hunter(
             "updated_at": now_iso,
         }
         persisted = db.upsert("jobs", record, conflict_cols=["user_id", "external_id"])
-        # Persist discovered public LinkedIn job-page recruiter cleanly into referral_contacts
         rec_info = item.get("discovered_recruiter") or {}
         if rec_info.get("name"):
             ck = (company.lower(), rec_info["name"].lower(), (rec_info.get("linkedin_url") or "").lower())
@@ -1249,16 +1734,46 @@ async def run_job_hunter(
     if conversation_id and saved_recruiter_ids:
         db.append_conv_state_ids(user_id, conversation_id, "contact_ids", saved_recruiter_ids)
 
-    # Enrich source transparency metrics (discovered vs unique_retained vs last_checked_at)
+    # Enrich source transparency metrics (discovered vs retained vs rejected_by_location vs rejected_by_role vs access_restrictions)
     for st in source_statuses:
         src_key = st.get("source", "")
         matched_cnt = 0
+        rej_loc = 0
+        rej_role = 0
         for u_src, u_val in unique_by_source.items():
             if u_src.lower() in src_key.lower() or src_key.lower() in u_src.lower():
                 matched_cnt += u_val
+        for r_src, r_val in rej_loc_by_source.items():
+            if r_src.lower() in src_key.lower() or src_key.lower() in r_src.lower():
+                rej_loc += r_val
+        for rr_src, rr_val in rej_role_by_source.items():
+            if rr_src.lower() in src_key.lower() or src_key.lower() in rr_src.lower():
+                rej_role += rr_val
         st["discovered"] = st.get("count", 0)
         st["unique_retained"] = matched_cnt
+        st["rejected_by_location"] = rej_loc
+        st["rejected_by_role"] = rej_role
+        st["access_restrictions"] = "" if st.get("status", "").startswith("Successfully") else (st.get("message") or st.get("status", ""))
         st["checked_at"] = now_iso
+        if st.get("raw_status") in ("connected", "ok", "no_results") and st["discovered"] == 0:
+            st["status"] = "Successfully searched (0 matches)"
+
+    # Deduplicate source_statuses by source name (combine counts across city fallback passes cleanly)
+    dedup_statuses: List[Dict[str, Any]] = []
+    idx_by_src: Dict[str, int] = {}
+    for st in source_statuses:
+        sk = (st.get("source") or "").strip().lower()
+        if sk in idx_by_src:
+            prev = dedup_statuses[idx_by_src[sk]]
+            prev["discovered"] = max(int(prev.get("discovered") or 0), int(st.get("discovered") or 0))
+            if st.get("status", "").startswith("Successfully searched") and not prev.get("status", "").startswith("Successfully searched"):
+                prev["status"] = st["status"]
+                prev["message"] = st.get("message") or prev.get("message")
+                prev["access_restrictions"] = ""
+        else:
+            idx_by_src[sk] = len(dedup_statuses)
+            dedup_statuses.append(st)
+    source_statuses = dedup_statuses
 
     db.upsert(
         "saved_searches",
@@ -1298,29 +1813,22 @@ async def run_job_hunter(
 
 
 async def check_all_job_sources() -> List[Dict[str, Any]]:
-    """Checks live availability of all configured job platforms without scraping restricted pages."""
+    """Checks live availability of primary Indian + optional fallback job platforms without bypassing protections."""
     results = await asyncio.gather(
-        _fetch_linkedin_guest("Software Engineer", "Remote", limit=2),
-        _fetch_remotive("Software", limit=2),
-        _fetch_arbeitnow("Developer", "", limit=2),
-        _fetch_jobicy("Developer", "", limit=2),
-        _fetch_remoteok("Developer", limit=2),
-        _fetch_himalayas("Developer", "", limit=2),
-        _fetch_greenhouse_boards("Engineer", "", limit=2),
-        _fetch_lever_boards("Engineer", "", limit=2),
-        _fetch_themuse("Developer", "", limit=2),
-        _fetch_internshala_public("Software", "", limit=2),
-        _check_respectful_platform("Indeed", "https://www.indeed.com/jobs?q=software+engineer"),
-        _check_respectful_platform("Naukri.com", "https://www.naukri.com/software-developer-jobs"),
+        _fetch_linkedin_guest("Python Developer", "India", limit=2),
+        _check_respectful_platform("Naukri.com", "https://www.naukri.com/python-developer-jobs"),
+        _fetch_internshala_public("Python", "India", limit=2),
+        _fetch_greenhouse_boards("Engineer", "India", limit=2),
+        _check_respectful_platform("Indeed", "https://www.indeed.com/jobs?q=python+developer&l=India"),
         _check_respectful_platform("Wellfound", "https://wellfound.com/jobs"),
-        _check_respectful_platform("Foundit", "https://www.foundit.in/srp/results?query=software"),
+        _check_respectful_platform("Foundit", "https://www.foundit.in/srp/results?query=python&locations=India"),
         _check_respectful_platform("Cutshort", "https://cutshort.io/jobs/python-developer-jobs"),
+        _fetch_remotive("Python", limit=2),
+        _fetch_arbeitnow("Python", "India", limit=2),
     )
     statuses: List[Dict[str, Any]] = []
     for item in results:
-        if isinstance(item, tuple):
-            statuses.append(item[1])
-        else:
-            statuses.append(item)
+        st = item[1] if isinstance(item, tuple) else item
+        statuses.append(_with_honest_status(st))
     return statuses
 

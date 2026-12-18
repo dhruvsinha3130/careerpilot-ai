@@ -19,7 +19,9 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 class Settings:
     APP_ENV: str = os.getenv("APP_ENV", "development").strip().lower()
     FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:3000").strip()
+    CORS_ORIGIN_REGEX: str = os.getenv("CORS_ORIGIN_REGEX", "").strip()
     JWT_SECRET: str = os.getenv("JWT_SECRET", "careerpilot-dev-secret-change-in-production")
+    CRON_SECRET: str = os.getenv("CRON_SECRET", "").strip()
 
     SUPABASE_URL: str = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
     SUPABASE_ANON_KEY: str = os.getenv("SUPABASE_ANON_KEY", "").strip()
@@ -56,6 +58,10 @@ class Settings:
                 if dev_origin not in origins:
                     origins.append(dev_origin)
         return origins
+
+    @property
+    def primary_frontend_url(self) -> str:
+        return self.cors_origins[0] if self.cors_origins else "http://localhost:3000"
 
 
 settings = Settings()

@@ -189,19 +189,43 @@ Return JSON: {{"intent": "...", "params": {{...}}}}"""
     return heuristic
 
 
-async def analyze_profile_and_resume(user_id: str) -> Dict[str, Any]:
+async def analyze_profile_and_resume(user_id: str, conversation_id: Optional[str] = None) -> Dict[str, Any]:
     aid = _log_activity(user_id, "Resume Analysis Agent", "Analyze uploaded resume & profile", "running", 35, "Extracting skills, projects, keywords, and improvement suggestions...")
-    profile = db.select_one("profiles", id=user_id) or {}
+    profile = dict(db.select_one("profiles", id=user_id) or {})
     prefs = db.select_one("job_preferences", user_id=user_id) or {}
-    resumes = db.select_all("resumes", user_id=user_id, order_by="created_at")
-    originals = [r for r in resumes if r.get("is_original")]
-    target_resume = originals[0] if originals else (resumes[0] if resumes else None)
+    target_resume = None
+    if conversation_id:
+        conv = db.get_conversation(user_id, conversation_id)
+        if conv:
+            if conv.get("preferences"):
+                prefs = {**prefs, **conv["preferences"]}
+            rid = conv.get("resume_id") or (conv.get("workflow_state") or {}).get("resume_id")
+            if rid:
+                target_resume = db.select_one("resumes", id=rid, user_id=user_id)
+    if not target_resume:
+        resumes = db.select_all("resumes", user_id=user_id, order_by="created_at")
+        originals = [r for r in resumes if r.get("is_original")]
+        target_resume = originals[0] if originals else (resumes[0] if resumes else None)
 
+    sd = (target_resume or {}).get("structured_data") or {}
     if not target_resume and not profile.get("skills"):
         _finish_activity(aid, user_id, "failed", "No resume uploaded to analyze.")
         raise ValueError("Please upload your resume first before running profile analysis.")
+    if target_resume and len((target_resume.get("extracted_text") or "").strip()) < 40 and not sd.get("skills") and not sd.get("projects"):
+        _finish_activity(aid, user_id, "failed", "Uploaded resume text could not be parsed cleanly.")
+        raise ValueError("Could not extract readable text from your uploaded resume. Please upload a clean text-based PDF or DOCX.")
 
-    skills = list(profile.get("skills") or (target_resume or {}).get("structured_data", {}).get("skills") or [])
+    skills = list(dict.fromkeys([*(sd.get("skills") or []), *(profile.get("skills") or [])]))
+    from ..services.resume_parser import categorize_skills
+    cats = categorize_skills(skills)
+    edu_list = sd.get("education") or profile.get("education") or []
+    proj_list = sd.get("projects") or profile.get("projects") or []
+    exp_list = sd.get("experience") or profile.get("experience") or []
+    intern_list = sd.get("internship_experience") or [e for e in exp_list if isinstance(e, dict) and "intern" in str(e.get("title", "")).lower()]
+    cert_list = sd.get("certifications") or profile.get("certifications") or []
+    proj_techs = sd.get("project_technologies") or list(dict.fromkeys([t for p in proj_list if isinstance(p, dict) for t in (p.get("tech_stack") or [])]))
+    primary_degree = (edu_list[0].get("degree") if edu_list and isinstance(edu_list[0], dict) else "")
+
     pref_skills = list(prefs.get("skills") or [])
     target_roles = list(prefs.get("target_roles") or [])
     lower_skills = {s.lower() for s in skills}
@@ -223,11 +247,11 @@ async def analyze_profile_and_resume(user_id: str) -> Dict[str, Any]:
                         missing_keywords.append(kw)
 
     suggestions: List[str] = []
-    if not profile.get("summary"):
+    if not (sd.get("summary") or profile.get("summary")):
         suggestions.append("Add a concise 2-3 sentence professional summary tailored to your target roles.")
     if missing_keywords:
         suggestions.append(f"If you have real experience with {', '.join(missing_keywords[:5])}, list them explicitly in your skills and project bullets for ATS matching.")
-    if not (profile.get("projects") or []):
+    if not proj_list:
         suggestions.append("Add 2-3 concrete projects with tech stack and specific deliverables.")
     if not suggestions:
         suggestions.append("Your profile covers core skills well. Keep project descriptions concise and outcome-focused.")
@@ -235,18 +259,32 @@ async def analyze_profile_and_resume(user_id: str) -> Dict[str, Any]:
     relevant_roles = target_roles or (
         ["Python Developer", "Backend Engineer"] if "python" in lower_skills else ["Software Engineer"]
     )
+    pref_comparison = {
+        "preference_roles": target_roles,
+        "preferred_locations": prefs.get("preferred_locations") or [],
+        "experience_level": prefs.get("experience_level") or "entry",
+        "matching_preference_skills": [s for s in pref_skills if s.lower() in lower_skills],
+        "missing_preference_skills": missing_keywords[:10],
+    }
 
     analysis = {
         "skills_detected": skills,
+        "programming_languages": sd.get("programming_languages") or cats["programming_languages"],
+        "frameworks": sd.get("frameworks") or cats["frameworks"],
+        "tools": sd.get("tools") or cats["tools"],
+        "project_technologies": proj_techs,
         "missing_or_weak_keywords": missing_keywords[:12],
         "relevant_job_roles": relevant_roles[:8],
         "resume_improvement_suggestions": suggestions,
-        "education": profile.get("education") or [],
-        "experience": profile.get("experience") or [],
-        "projects": profile.get("projects") or [],
-        "certifications": profile.get("certifications") or [],
-        "technologies": skills[:15],
-        "keywords": skills[:15],
+        "education": edu_list,
+        "degree": primary_degree,
+        "experience": exp_list,
+        "internship_experience": intern_list,
+        "projects": proj_list,
+        "certifications": cert_list,
+        "technologies": skills[:20],
+        "keywords": sd.get("keywords") or cats["keywords"] or skills[:15],
+        "preference_comparison": pref_comparison,
         "analyzed_at": utc_now(),
     }
 
@@ -410,8 +448,12 @@ async def handle_careerpilot_command(
 
             aid2 = _log_activity(user_id, "Job Matcher", "Score discovered jobs", "running", 65, "Analyzing resume vs job requirements...")
             new_ids = [j["id"] for j in search_res["jobs"]]
-            scored = await score_jobs_for_user(user_id, new_ids)
-            _finish_activity(aid2, user_id, "completed", f"Scored {len(scored)} unique jobs.")
+            try:
+                scored = await score_jobs_for_user(user_id, new_ids, conversation_id=conv_id or None)
+                _finish_activity(aid2, user_id, "completed", f"Scored {len(scored)} unique jobs.")
+            except ValueError as resume_err:
+                _finish_activity(aid2, user_id, "failed", str(resume_err))
+                raise ValueError(str(resume_err))
 
             # Automated connected HR Radar discovery running cleanly with each job search
             hr_found = 0
@@ -762,13 +804,20 @@ async def handle_careerpilot_command(
                 low_cmd = command.lower()
                 if sel_job and ("match" in low_cmd or "%" in low_cmd or "score" in low_cmd):
                     bd = sel_job.get("match_breakdown") or {}
+                    sm = bd.get("skills_match") or {}
+                    pr = bd.get("project_relevance") or {}
+                    ee = bd.get("experience_eligibility") or {}
+                    ed = bd.get("education_eligibility") or {}
+                    lm = bd.get("location_match") or {}
                     reply = (
                         f"**Match Breakdown for {sel_job.get('title')} at {sel_job.get('company')} ({sel_job.get('match_score')}%):**\n"
-                        f"- **Technical Skills:** {bd.get('skills_score', 'N/A')}/35 (Matching: {', '.join(sel_job.get('matching_skills') or []) or 'None'})\n"
-                        f"- **Experience:** {bd.get('experience_score', 'N/A')}/20 | **Projects:** {bd.get('projects_score', 'N/A')}/15\n"
-                        f"- **Education:** {bd.get('education_score', 'N/A')}/10 | **Location/Mode:** {bd.get('location_score', 'N/A')}/10 | **Other:** {bd.get('other_score', 'N/A')}/10\n"
-                        f"- **Missing Skills:** {', '.join(sel_job.get('missing_skills') or []) or 'None'}\n"
-                        f"- **Reason:** {sel_job.get('why_suitable', '')}"
+                        f"- **Skills Match:** {sm.get('percentage', 'N/A')}% (Matched: {', '.join(sel_job.get('matching_skills') or []) or 'None'})\n"
+                        f"- **Project Relevance:** {pr.get('percentage', 'N/A')}% ({', '.join(pr.get('matched_projects') or []) or 'No direct overlap'})\n"
+                        f"- **Experience Eligibility:** {ee.get('code', 'CHECK')} (Eligible: {ee.get('eligible', True)})\n"
+                        f"- **Education Eligibility:** {ed.get('status', 'Checked')}\n"
+                        f"- **Location Match:** {lm.get('label', sel_job.get('location', ''))}\n"
+                        f"- **Missing Requirements:** {', '.join(sel_job.get('missing_skills') or []) or 'None'}\n"
+                        f"- **Final Score:** {bd.get('final_match_score', sel_job.get('match_score'))}%"
                     )
                 elif sel_company and "company" in low_cmd:
                     reply = (
@@ -810,6 +859,7 @@ async def handle_careerpilot_command(
         )
     except Exception as exc:
         _finish_activity(master_aid, user_id, "failed", str(exc))
+        action_data["error"] = str(exc)
         reply = f"CareerPilot encountered an issue: {exc}"
 
     assistant_msg = db.upsert(

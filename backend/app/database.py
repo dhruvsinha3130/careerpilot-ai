@@ -427,11 +427,16 @@ class DatabaseService:
     def upsert(self, table: str, data: Dict[str, Any], conflict_cols: List[str] = None) -> Dict[str, Any]:
         mode = self._ensure_mode()
         conflict_cols = conflict_cols or ["id"]
-        if "id" not in data and table not in ("profiles", "user_settings"):
-            data["id"] = str(uuid.uuid4())
 
         if mode == "supabase":
             payload = self._sb_clean_payload(table, data)
+            # Never send or generate a synthetic `id` when resolving conflict on non-id columns
+            # (e.g. user_id,external_id on jobs, or user_id,name on companies); otherwise
+            # Postgres ON CONFLICT DO UPDATE tries to overwrite existing `id` and throws 409 FK violations.
+            if "id" not in conflict_cols:
+                payload.pop("id", None)
+            elif "id" not in payload and table not in ("profiles", "user_settings"):
+                payload["id"] = str(uuid.uuid4())
             on_conflict = ",".join(conflict_cols)
             r = self._http.post(
                 f"{settings.SUPABASE_URL}/rest/v1/{table}",
@@ -443,10 +448,13 @@ class DatabaseService:
             rows = r.json()
             return self._deserialize_row(rows[0]) if rows else payload
 
-        ser = self._serialize_sqlite(data)
+        local_data = dict(data)
+        if "id" not in local_data and table not in ("profiles", "user_settings"):
+            local_data["id"] = str(uuid.uuid4())
+        ser = self._serialize_sqlite(local_data)
         cols = list(ser.keys())
         placeholders = ", ".join(["?"] * len(cols))
-        updates = ", ".join([f"{c} = excluded.{c}" for c in cols if c not in conflict_cols])
+        updates = ", ".join([f"{c} = excluded.{c}" for c in cols if c not in conflict_cols and c != "id"])
         conflict = ", ".join(conflict_cols)
         if updates:
             sql = f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders}) ON CONFLICT({conflict}) DO UPDATE SET {updates}"
@@ -456,7 +464,7 @@ class DatabaseService:
             conn.execute(sql, [ser[c] for c in cols])
             conn.commit()
         where = {c: ser[c] for c in conflict_cols if c in ser}
-        return self.select_one(table, **where) or data
+        return self.select_one(table, **where) or local_data
 
     def update_by_id(self, table: str, record_id: str, user_id: str, updates: Dict[str, Any], id_col: str = "id") -> Optional[Dict[str, Any]]:
         mode = self._ensure_mode()

@@ -1,10 +1,12 @@
 import asyncio
 from contextlib import asynccontextmanager
 import os
+import secrets
 import uuid
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 import httpx
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, Response
 
@@ -122,6 +124,7 @@ from .agents.job_monitor import (
     get_notification_prefs,
     list_monitor_profiles,
     monitor_scheduler_loop,
+    run_due_monitors_once,
     run_monitor_cycle,
     save_notification_prefs,
     upsert_monitor_profile,
@@ -153,6 +156,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
+    allow_origin_regex=settings.CORS_ORIGIN_REGEX or None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -170,11 +174,48 @@ def _mask_secret(val: str) -> str:
 # ======================== HEALTH ========================
 @app.get("/api/health")
 async def health_check() -> Dict[str, Any]:
+    db_mode = db.active_mode
+    db_connected = False
+    db_status_label = "Database connection failed"
+
+    if db_mode == "supabase":
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                r = await client.get(
+                    f"{settings.SUPABASE_URL}/rest/v1/profiles?select=id&limit=1",
+                    headers={
+                        "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+                        "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+                    },
+                )
+            if r.status_code in (200, 206):
+                db_connected = True
+                db_status_label = "Connected · Supabase"
+            else:
+                db_mode = "database_connection_failed"
+                db_status_label = "Database connection failed"
+        except Exception:
+            db_mode = "database_connection_failed"
+            db_status_label = "Database connection failed"
+    elif db_mode == "local_sqlite":
+        try:
+            with db._conn() as conn:
+                conn.execute("SELECT 1")
+            db_connected = True
+            db_status_label = "Connected · Local SQLite"
+        except Exception:
+            db_mode = "database_connection_failed"
+            db_status_label = "Database connection failed"
+    else:
+        db_status_label = "Database connection failed"
+
     return {
-        "status": "degraded" if db.active_mode == "misconfigured_production" else "ok",
+        "status": "ok" if db_connected else "degraded",
         "service": "CareerPilot AI Backend",
         "app_env": settings.APP_ENV,
-        "database_mode": db.active_mode,
+        "database_mode": db_mode,
+        "database_connected": db_connected,
+        "database_status_label": db_status_label,
         "supabase_configured": settings.supabase_configured,
         "timestamp": utc_now(),
     }
@@ -684,7 +725,7 @@ async def analyze_resume_endpoint(
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     try:
-        out = await analyze_profile_and_resume(user["id"])
+        out = await analyze_profile_and_resume(user["id"], conversation_id=conversation_id)
         if conversation_id and out.get("analysis"):
             db.update_conversation(user["id"], conversation_id, {"workflow_state": {"analysis": out["analysis"]}})
         return {**out, "workflow": compute_user_workflow(user["id"])}
@@ -839,12 +880,22 @@ def _safe_resume_view(r: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     }
 
 
-def _build_conversation_snapshot(uid: str, conv: Dict[str, Any]) -> Dict[str, Any]:
+def _build_conversation_snapshot(uid: str, conv: Dict[str, Any], msg_limit: int = 50, msg_offset: int = 0) -> Dict[str, Any]:
     cid = conv["id"]
     wf = {**db.default_workflow_state(), **(conv.get("workflow_state") or {})}
 
     all_msgs = db.select_all("chat_messages", user_id=uid, order_by="created_at", desc=False)
-    conv_msgs = [m for m in all_msgs if isinstance(m.get("metadata"), dict) and m["metadata"].get("conversation_id") == cid]
+    conv_msgs_full = [m for m in all_msgs if isinstance(m.get("metadata"), dict) and m["metadata"].get("conversation_id") == cid]
+    total_messages = len(conv_msgs_full)
+    if msg_limit > 0 and total_messages > msg_limit + msg_offset:
+        end_idx = total_messages - msg_offset
+        start_idx = max(0, end_idx - msg_limit)
+        conv_msgs = conv_msgs_full[start_idx:end_idx]
+        has_more_messages = start_idx > 0
+    else:
+        end_idx = max(0, total_messages - msg_offset)
+        conv_msgs = conv_msgs_full[:end_idx]
+        has_more_messages = False
 
     resume_id = conv.get("resume_id") or wf.get("resume_id")
     resumes_all = db.select_all("resumes", user_id=uid, order_by="created_at")
@@ -952,6 +1003,8 @@ def _build_conversation_snapshot(uid: str, conv: Dict[str, Any]) -> Dict[str, An
     return {
         "conversation": conv,
         "messages": conv_msgs,
+        "total_messages": total_messages,
+        "has_more_messages": has_more_messages,
         "resume": _safe_resume_view(conv_resume),
         "preferences": prefs,
         "analysis": analysis,
@@ -997,12 +1050,14 @@ async def create_conversation_endpoint(
 @app.get("/api/conversations/{conv_id}")
 async def get_conversation_endpoint(
     conv_id: str,
+    msg_limit: int = 50,
+    msg_offset: int = 0,
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     conv = db.get_conversation(user["id"], conv_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found.")
-    return _build_conversation_snapshot(user["id"], conv)
+    return _build_conversation_snapshot(user["id"], conv, msg_limit=msg_limit, msg_offset=msg_offset)
 
 
 @app.put("/api/conversations/{conv_id}")
@@ -1097,8 +1152,13 @@ async def search_jobs(body: JobSearchRequest, user: Dict[str, Any] = Depends(get
     _finish_activity(aid1, uid, "completed", f"Found {res['total_found']} unique live jobs.")
 
     aid2 = _log_activity(uid, "Job Matcher", "Score search results", "running", 60)
-    scored = await score_jobs_for_user(uid, [j["id"] for j in res["jobs"]])
-    _finish_activity(aid2, uid, "completed", f"Scored {len(scored)} jobs.")
+    try:
+        search_jids = [j["id"] for j in res["jobs"]]
+        scored = await score_jobs_for_user(uid, search_jids, conversation_id=body.conversation_id) if search_jids else []
+        _finish_activity(aid2, uid, "completed", f"Scored {len(scored)} jobs.")
+    except ValueError as exc:
+        _finish_activity(aid2, uid, "failed", str(exc))
+        raise HTTPException(status_code=400, detail=str(exc))
 
     res["jobs"] = scored
     return res
@@ -1411,11 +1471,12 @@ async def gmail_auth_url(user: Dict[str, Any] = Depends(get_current_user)) -> Di
 
 @app.get("/api/gmail/callback")
 async def gmail_callback(code: str, state: str):
+    front = settings.primary_frontend_url
     try:
         await handle_gmail_callback(code, state)
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/settings?gmail=connected")
+        return RedirectResponse(url=f"{front}/settings?gmail=connected")
     except Exception as exc:
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/settings?gmail_error={str(exc)}")
+        return RedirectResponse(url=f"{front}/settings?gmail_error={quote(str(exc), safe='')}")
 
 
 # ======================== ONE-CLICK APPLICATION REVIEW & PREPARE ========================
@@ -1938,6 +1999,24 @@ async def trigger_monitor_now(monitor_id: str, user: Dict[str, Any] = Depends(ge
         raise HTTPException(status_code=404, detail=str(exc))
 
 
+@app.api_route("/api/cron/run-monitors", methods=["GET", "POST"])
+async def trigger_due_monitors_cron(
+    x_cron_secret: Optional[str] = Header(default=None, alias="X-Cron-Secret"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> Dict[str, Any]:
+    """Protected external cron trigger so background monitoring runs 24/7 even on sleeping free-tier hosts."""
+    expected = settings.CRON_SECRET
+    if not expected:
+        raise HTTPException(status_code=403, detail="CRON_SECRET is not configured on the backend.")
+    provided = (x_cron_secret or "").strip()
+    if not provided and authorization and authorization.lower().startswith("bearer "):
+        provided = authorization[7:].strip()
+    if not provided or not secrets.compare_digest(provided, expected):
+        raise HTTPException(status_code=403, detail="Invalid or missing cron secret.")
+    ran = await run_due_monitors_once()
+    return {"status": "ok", "ran_monitors": ran, "timestamp": utc_now()}
+
+
 @app.get("/api/gmail/labels")
 async def get_gmail_labels_endpoint(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
@@ -2079,12 +2158,13 @@ async def linkedin_auth_url(user: Dict[str, Any] = Depends(get_current_user)) ->
 
 @app.get("/api/linkedin/callback")
 async def linkedin_callback(code: str, state: str):
+    front = settings.primary_frontend_url
     try:
         res = await handle_linkedin_callback(code, state)
-        name = res.get("profile", {}).get("name", "")
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/settings?linkedin=connected&member={name}")
+        name = quote(str(res.get("profile", {}).get("name", "") or ""), safe="")
+        return RedirectResponse(url=f"{front}/settings?linkedin=connected&member={name}")
     except Exception as exc:
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/settings?linkedin_error={str(exc)}")
+        return RedirectResponse(url=f"{front}/settings?linkedin_error={quote(str(exc), safe='')}")
 
 
 @app.post("/api/linkedin/test")
