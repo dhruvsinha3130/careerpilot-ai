@@ -1148,5 +1148,207 @@ def test_extended_preferences_pagination_and_smart_prompt():
                 )
 
 
+def test_preferences_prompt_sync_and_job_search_resilience():
+    """Verifies smart default prompt parsing, stale preference non-reuse, multi-source partial results, and honest zero-result handling."""
+    import asyncio
+    from unittest.mock import patch
+    from app.agents import job_hunter
+    from app.agents.orchestrator import _heuristic_parse_command, handle_careerpilot_command
+    from app.config import settings as app_settings
+
+    # 1. Full Smart Default Prompt (with 'Filter by' and 'Match jobs...') MUST route to find_jobs, NOT match_jobs/filter_jobs
+    full_default = (
+        "@CareerPilot Find 20 relevant entry-level and fresher-friendly job opportunities in India "
+        "based on my uploaded resume and saved preferences. Prioritize Python Developer, AI/ML Engineer, "
+        "AI Engineer, AI Solution Developer, Machine Learning Engineer, and Full Stack Developer roles. "
+        "Match jobs against my skills and experience, show the best matches first."
+    )
+    p_def = _heuristic_parse_command(full_default)
+    assert p_def["intent"] == "find_jobs", f"Expected find_jobs, got {p_def}"
+    assert len(p_def["params"]["roles"]) == 6
+
+    p_fintech = _heuristic_parse_command(
+        "@CareerPilot Find 20 relevant fresher job opportunities in Patna, Remote India "
+        "based on my uploaded resume and saved preferences. Prioritize Python Developer, and AI/ML Engineer roles. "
+        "Filter by work mode: Remote, Hybrid; target industries: Finance & FinTech. Match jobs against my skills and experience."
+    )
+    assert p_fintech["intent"] == "find_jobs", f"Expected find_jobs, got {p_fintech}"
+    assert p_fintech["params"]["roles"] == ["Python Developer", "AI/ML Engineer"]
+    assert "Finance & FinTech" in p_fintech["params"]["industries"]
+    assert "Patna" in p_fintech["params"]["location"]
+    assert p_fintech["params"]["work_mode"] == "", "Multi-city + Remote India must not force remote-only"
+
+    # 2. Preference updates without conversation_id MUST override older conversation snapshots
+    em = f"cp_sync_{uuid.uuid4().hex[:7]}@gmail.com"
+    uid = None
+    if app_settings.supabase_configured:
+        import httpx
+        adm = httpx.post(
+            f"{app_settings.SUPABASE_URL}/auth/v1/admin/users",
+            headers={
+                "apikey": app_settings.SUPABASE_SERVICE_ROLE_KEY,
+                "Authorization": f"Bearer {app_settings.SUPABASE_SERVICE_ROLE_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={"email": em, "password": "Password123!", "email_confirm": True},
+            timeout=12.0,
+        )
+        assert adm.status_code in (200, 201), adm.text
+        uid = adm.json()["id"]
+    else:
+        r_reg = client.post("/api/auth/register", json={"email": em, "password": "Password123!", "full_name": "Sync Tester"})
+        assert r_reg.status_code == 200
+    r_log = client.post("/api/auth/login", json={"email": em, "password": "Password123!"})
+    assert r_log.status_code == 200
+    hdr = {"Authorization": f"Bearer {r_log.json()['access_token']}"}
+    user_id = r_log.json()["user"]["id"]
+
+    try:
+        # Create chat & save Preference Set 1 tied to this chat
+        cid = client.post("/api/conversations", headers=hdr, json={"title": "Search Project"}).json()["conversation"]["id"]
+        r1 = client.put(
+            "/api/preferences",
+            headers=hdr,
+            json={
+                "target_roles": ["Python Developer", "Backend Developer"],
+                "preferred_locations": ["Bengaluru"],
+                "preferred_industries": ["Artificial Intelligence"],
+                "experience_level": "fresher",
+                "work_mode": "any",
+                "work_modes": ["Remote", "Hybrid"],
+                "employment_types": ["Full-time", "Internship"],
+                "conversation_id": cid,
+            },
+        )
+        assert r1.status_code == 200
+
+        # Update account preferences globally WITHOUT conversation_id (simulating /preferences page)
+        r2 = client.put(
+            "/api/preferences",
+            headers=hdr,
+            json={
+                "target_roles": ["Data Analyst", "Power BI Developer"],
+                "preferred_locations": ["Patna", "Remote India"],
+                "preferred_industries": ["Finance & FinTech", "Banking"],
+                "experience_level": "entry",
+                "work_mode": "any",
+                "work_modes": [],
+                "employment_types": ["Full-time"],
+            },
+        )
+        assert r2.status_code == 200
+
+        # Reloading old conversation snapshot MUST show the newly updated Set 2 preferences, NOT stale Set 1
+        snap = client.get(f"/api/conversations/{cid}", headers=hdr).json()
+        assert snap["preferences"]["target_roles"] == ["Data Analyst", "Power BI Developer"]
+        assert snap["preferences"]["preferred_industries"] == ["Finance & FinTech", "Banking"]
+        assert snap["preferences"]["preferred_locations"] == ["Patna", "Remote India"]
+
+        # 3. Partial-source resilience + no salary drop + URL dedup + preference usage during discovery
+        async def _fake_linkedin(*args, **kwargs):
+            return [], {"source": "LinkedIn Jobs", "status": "rate_limited", "message": "HTTP 429", "count": 0}
+
+        async def _fake_greenhouse(*args, **kwargs):
+            return [
+                {
+                    "title": "Junior Data Analyst",
+                    "company": "FinEdge India",
+                    "location": "Remote - India",
+                    "salary": "",
+                    "experience_required": "Fresher / 0-1 years",
+                    "posted_date": "2026-12-18",
+                    "source": "Greenhouse Career Page",
+                    "application_url": "https://boards.greenhouse.io/finedge/jobs/101?utm_source=test",
+                    "description": "Data Analyst working on SQL, Python, Power BI dashboards for FinTech payments.",
+                    "employment_type": "Full-time",
+                },
+                {
+                    # Duplicate canonical URL (same job without utm_source)
+                    "title": "Junior Data Analyst",
+                    "company": "FinEdge India",
+                    "location": "Remote - India",
+                    "salary": "",
+                    "experience_required": "0-1 years",
+                    "posted_date": "2026-12-18",
+                    "source": "Greenhouse Career Page",
+                    "application_url": "https://boards.greenhouse.io/finedge/jobs/101",
+                    "description": "Data Analyst working on SQL, Python, Power BI dashboards for FinTech payments.",
+                    "employment_type": "Full-time",
+                },
+            ], {"source": "Greenhouse Career Pages", "status": "connected", "message": "OK", "count": 2}
+
+        async def _empty_source(*args, **kwargs):
+            return [], {"source": "Other", "status": "unavailable", "message": "Timeout", "count": 0}
+
+        async def _fake_platform(name: str, url: str):
+            return {"source": name, "status": "protected", "message": "Protected", "search_url": url, "count": 0}
+
+        async def _fake_remote(*args, **kwargs):
+            return [], []
+
+        with (
+            patch.object(job_hunter, "_fetch_linkedin_guest", side_effect=_fake_linkedin),
+            patch.object(job_hunter, "_fetch_internshala_public", side_effect=_empty_source),
+            patch.object(job_hunter, "_fetch_greenhouse_boards", side_effect=_fake_greenhouse),
+            patch.object(job_hunter, "_fetch_lever_boards", side_effect=_empty_source),
+            patch.object(job_hunter, "_fetch_ashby_boards", side_effect=_empty_source),
+            patch.object(job_hunter, "_check_respectful_platform", side_effect=_fake_platform),
+            patch.object(job_hunter, "_gather_remote_india_fallback", side_effect=_fake_remote),
+        ):
+            res_partial = asyncio.run(job_hunter.run_job_hunter(user_id=user_id, limit=20, conversation_id=cid))
+            assert res_partial["total_found"] == 1
+            assert res_partial["jobs"][0]["title"] == "Junior Data Analyst"
+            assert res_partial["jobs"][0]["salary"] == ""
+            assert any(s["status"] == "Rate limited" for s in res_partial["source_statuses"])
+
+        # 4. Honest zero-results response (NEVER report 'Scored and ranked 0 jobs' or success)
+        async def _zero_hunter(*args, **kwargs):
+            return {
+                "query": "Data Analyst",
+                "location": "Patna, Remote India",
+                "requested_limit": 20,
+                "search_session_id": "zero_sess",
+                "jobs": [],
+                "total_found": 0,
+                "exact_matches_count": 0,
+                "relaxed_matches_count": 0,
+                "expansion_note": "",
+                "duplicates_flagged": 0,
+                "excluded_jobs": [],
+                "excluded_count": 4,
+                "source_statuses": [{"source": "LinkedIn Jobs", "status": "Rate limited", "discovered": 0, "unique_retained": 0}],
+            }
+
+        async def _zero_hr(*args, **kwargs):
+            return {"relevant_count": 0, "posts": [], "source_status": {}}
+
+        with (
+            patch("app.agents.orchestrator.run_job_hunter", side_effect=_zero_hunter),
+            patch("app.agents.orchestrator.discover_hr_posts", side_effect=_zero_hr),
+        ):
+            chat_zero = client.post(
+                "/api/chat",
+                headers=hdr,
+                json={"command": "@CareerPilot Find 20 Data Analyst jobs in Patna, Remote India", "conversation_id": cid},
+            )
+            assert chat_zero.status_code == 200
+            body_z = chat_zero.json()
+            assert body_z["action_data"]["zero_results"] is True
+            assert body_z["action_data"]["retry_recommended"] is True
+            assert "No matching live jobs" in body_z["message"]["content"]
+            assert "Scored and ranked 0" not in body_z["message"]["content"]
+    finally:
+        if uid and app_settings.supabase_configured:
+            import httpx
+            httpx.delete(
+                f"{app_settings.SUPABASE_URL}/auth/v1/admin/users/{uid}",
+                headers={
+                    "apikey": app_settings.SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {app_settings.SUPABASE_SERVICE_ROLE_KEY}",
+                },
+                timeout=10.0,
+            )
+
+
 
 

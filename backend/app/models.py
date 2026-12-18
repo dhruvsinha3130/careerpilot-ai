@@ -77,11 +77,15 @@ class CommandRequest(BaseModel):
 
 class JobSearchRequest(BaseModel):
     role: Optional[str] = ""
+    roles: List[str] = Field(default_factory=list)
     skills: List[str] = Field(default_factory=list)
     location: Optional[str] = ""
     experience_level: Optional[str] = ""
     work_mode: Optional[str] = ""
+    work_modes: List[str] = Field(default_factory=list)
     employment_type: Optional[str] = ""
+    employment_types: List[str] = Field(default_factory=list)
+    preferred_industries: List[str] = Field(default_factory=list)
     limit: int = 25
     conversation_id: Optional[str] = None
     posted_within_days: Optional[int] = None

@@ -62,6 +62,7 @@ import {
   DEFAULT_FALLBACK_PROMPT,
   EMPLOYMENT_TYPE_OPTIONS,
   EXPERIENCE_OPTIONS,
+  formatSavedPreferencesBadges,
   INDUSTRY_OPTIONS,
   LOCATION_OPTIONS,
   QUICK_PROMPT_SUGGESTIONS,
@@ -157,18 +158,29 @@ export default function IndependentProjectChatWorkspace() {
 
   const [tab, setTab] = useState<WorkspaceTab>("chat");
   const [restoringHistory, setRestoringHistory] = useState(false);
+  const [restoreDismissed, setRestoreDismissed] = useState(false);
   const [restoreError, setRestoreError] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const requestSeqRef = useRef(0);
   const userEditedCommandRef = useRef(false);
+  const [userEditedCommand, setUserEditedCommand] = useState(false);
+  const lastAutoPromptRef = useRef<string>(DEFAULT_FALLBACK_PROMPT);
+  const [promptOutOfSync, setPromptOutOfSync] = useState(false);
   const [accountPrefs, setAccountPrefs] = useState<any>({});
+  const accountPrefsRef = useRef<any>({});
   const [accountHasResume, setAccountHasResume] = useState(false);
   const [accountResumeName, setAccountResumeName] = useState("");
 
   // Composer & upload state (pre-filled with editable Smart Default Prompt, never auto-submitted)
   const [command, setCommand] = useState(DEFAULT_FALLBACK_PROMPT);
   const [sending, setSending] = useState(false);
+  const [lastSearchCmd, setLastSearchCmd] = useState("");
+  const [lastSearchMeta, setLastSearchMeta] = useState<{
+    requestedLimit: number;
+    excludedCount: number;
+    zeroResults: boolean;
+  } | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadingFile, setUploadingFile] = useState<File | null>(null);
@@ -185,7 +197,8 @@ export default function IndependentProjectChatWorkspace() {
   const [selLocs, setSelLocs] = useState<string[]>([]);
   const [customLoc, setCustomLoc] = useState("");
   const [selIndustries, setSelIndustries] = useState<string[]>([]);
-  const [selWorkMode, setSelWorkMode] = useState("any");
+  const [customIndustry, setCustomIndustry] = useState("");
+  const [selWorkModes, setSelWorkModes] = useState<string[]>([]);
   const [selEmpTypes, setSelEmpTypes] = useState<string[]>(["Full-time"]);
   const [salaryMin, setSalaryMin] = useState("");
   const [salaryMax, setSalaryMax] = useState("");
@@ -234,6 +247,38 @@ export default function IndependentProjectChatWorkspace() {
   const [ivSection, setIvSection] = useState<string>("company_questions");
   const [mockAnswer, setMockAnswer] = useState("");
 
+  const syncPromptFromPrefs = useCallback((nextPrefs: any, nextResume: any, allowWhenEmptyMessages = true) => {
+    const nextAuto = buildSmartDefaultPrompt(nextPrefs, nextResume);
+    const prevAuto = lastAutoPromptRef.current;
+    if (nextAuto === prevAuto && userEditedCommandRef.current) {
+      return;
+    }
+    setCommand((cur) => {
+      if (!userEditedCommandRef.current && allowWhenEmptyMessages) {
+        lastAutoPromptRef.current = nextAuto;
+        setPromptOutOfSync(false);
+        return nextAuto;
+      }
+      if (cur.trim() === prevAuto.trim()) {
+        lastAutoPromptRef.current = nextAuto;
+        setPromptOutOfSync(false);
+        return nextAuto;
+      }
+      if (cur.startsWith(prevAuto)) {
+        const manualSuffix = cur.slice(prevAuto.length);
+        lastAutoPromptRef.current = nextAuto;
+        setPromptOutOfSync(false);
+        return `${nextAuto}${manualSuffix}`;
+      }
+      // Preserve completely custom manual prompt; offer one-click sync if preferences changed
+      lastAutoPromptRef.current = nextAuto;
+      if (nextAuto !== prevAuto) {
+        setPromptOutOfSync(true);
+      }
+      return cur;
+    });
+  }, []);
+
   const resetEmptyState = useCallback(() => {
     chatAbortRef.current?.abort();
     chatAbortRef.current = null;
@@ -246,6 +291,8 @@ export default function IndependentProjectChatWorkspace() {
     setMessages([]);
     setHasMoreMessages(false);
     setLastFailedCmd("");
+    setLastSearchCmd("");
+    setLastSearchMeta(null);
     setResume(null);
     setPreferences({});
     setAnalysis(null);
@@ -261,22 +308,32 @@ export default function IndependentProjectChatWorkspace() {
     setBatchSummary(null);
     setRoleReadiness([]);
     setLinkedinMonitoring(null);
-    setSelRoles(accountPrefs?.target_roles || []);
-    setSelLocs(accountPrefs?.preferred_locations || []);
-    setSelIndustries(accountPrefs?.preferred_industries || []);
-    setSelExp(accountPrefs?.experience_level || "entry");
-    setSelWorkMode(accountPrefs?.work_mode || "any");
+    const acc = accountPrefsRef.current || accountPrefs || {};
+    setSelRoles(acc?.target_roles || []);
+    setSelLocs(acc?.preferred_locations || []);
+    setSelIndustries(acc?.preferred_industries || []);
+    setSelExp(acc?.experience_level || "entry");
+    const accWms: string[] = Array.isArray(acc?.work_modes) && acc.work_modes.length
+      ? acc.work_modes.map((w: any) => String(w).trim()).filter((w: string) => w && w.toLowerCase() !== "any")
+      : acc?.work_mode && String(acc.work_mode).toLowerCase() !== "any"
+      ? [String(acc.work_mode)]
+      : [];
+    setSelWorkModes(accWms);
     setSelEmpTypes(
-      Array.isArray(accountPrefs?.employment_types) && accountPrefs.employment_types.length
-        ? accountPrefs.employment_types
-        : accountPrefs?.employment_type
-        ? [String(accountPrefs.employment_type)]
+      Array.isArray(acc?.employment_types) && acc.employment_types.length
+        ? acc.employment_types
+        : acc?.employment_type
+        ? [String(acc.employment_type)]
         : ["Full-time"]
     );
-    setSalaryMin(accountPrefs?.salary_min || "");
-    setSalaryMax(accountPrefs?.salary_max || "");
+    setSalaryMin(acc?.salary_min || "");
+    setSalaryMax(acc?.salary_max || "");
     userEditedCommandRef.current = false;
-    setCommand(buildSmartDefaultPrompt(accountPrefs));
+    setUserEditedCommand(false);
+    setPromptOutOfSync(false);
+    const nextP = buildSmartDefaultPrompt(acc);
+    lastAutoPromptRef.current = nextP;
+    setCommand(nextP);
     setUploadConfirmed(null);
     setShowPrefCard(false);
     setTab("chat");
@@ -290,7 +347,14 @@ export default function IndependentProjectChatWorkspace() {
     setMessages(snapMsgs);
     setHasMoreMessages(Boolean(snap?.has_more_messages));
     setResume(snap?.resume || null);
-    const pr = { ...(accountPrefs || {}), ...(snap?.preferences || {}) };
+    const accPr = accountPrefsRef.current || {};
+    const snapPr = snap?.preferences || {};
+    const pr =
+      String(snapPr.updated_at || "") > String(accPr.updated_at || "")
+        ? snapPr
+        : Object.keys(accPr).length
+        ? accPr
+        : snapPr;
     setPreferences(pr);
     setAnalysis(snap?.analysis || null);
     const jList = snap?.jobs || [];
@@ -302,6 +366,14 @@ export default function IndependentProjectChatWorkspace() {
     setOutreachList(snap?.outreach || []);
     setInterviews(snap?.interviews || []);
     setSourceStatuses(snap?.latest_source_statuses || []);
+    const lastSearch = Array.isArray(snap?.search_history) && snap.search_history.length ? snap.search_history[0] : null;
+    if (lastSearch) {
+      setLastSearchMeta({
+        requestedLimit: Number(lastSearch.filters?.requested_limit || 20),
+        excludedCount: 0,
+        zeroResults: Number(lastSearch.results_count || 0) === 0,
+      });
+    }
     setMonitor(snap?.monitor || null);
     setHrRadarPosts(snap?.hr_radar_posts || []);
     setBatchSummary(snap?.batch_summary || null);
@@ -312,7 +384,12 @@ export default function IndependentProjectChatWorkspace() {
     setSelLocs(pr.preferred_locations || []);
     setSelIndustries(pr.preferred_industries || []);
     setSelExp(pr.experience_level || "entry");
-    setSelWorkMode(pr.work_mode || "any");
+    const prWms: string[] = Array.isArray(pr.work_modes) && pr.work_modes.length
+      ? pr.work_modes.map((w: any) => String(w).trim()).filter((w: string) => w && w.toLowerCase() !== "any")
+      : pr.work_mode && String(pr.work_mode).toLowerCase() !== "any"
+      ? [String(pr.work_mode)]
+      : [];
+    setSelWorkModes(prWms);
     setSelEmpTypes(
       Array.isArray(pr.employment_types) && pr.employment_types.length
         ? pr.employment_types
@@ -322,9 +399,7 @@ export default function IndependentProjectChatWorkspace() {
     );
     setSalaryMin(pr.salary_min || "");
     setSalaryMax(pr.salary_max || "");
-    if (!userEditedCommandRef.current && snapMsgs.length === 0) {
-      setCommand(buildSmartDefaultPrompt(pr, snap?.resume));
-    }
+    syncPromptFromPrefs(pr, snap?.resume, snapMsgs.length === 0);
 
     setActiveCustId((prev) => {
       if (crList.length > 0 && !crList.some((r: any) => r.id === prev)) {
@@ -341,7 +416,7 @@ export default function IndependentProjectChatWorkspace() {
       }
       return prev;
     });
-  }, []);
+  }, [syncPromptFromPrefs]);
 
   const loadConversation = useCallback(async (targetId?: string, silent = false) => {
     const seq = ++requestSeqRef.current;
@@ -353,6 +428,7 @@ export default function IndependentProjectChatWorkspace() {
     // Stay directly on the Instant Dashboard after fresh login when no specific chat is active
     if (!idToLoad) {
       setRestoringHistory(false);
+      setRestoreDismissed(false);
       setRestoreError("");
       setConvId("");
       return;
@@ -360,6 +436,7 @@ export default function IndependentProjectChatWorkspace() {
 
     if (!silent) {
       setRestoringHistory(true);
+      setRestoreDismissed(false);
       setRestoreError("");
     }
     setError("");
@@ -381,7 +458,10 @@ export default function IndependentProjectChatWorkspace() {
         resetEmptyState();
       } else {
         const msg = err.message || "Could not restore previous conversation.";
-        if (!silent) setRestoreError(msg);
+        if (!silent) {
+          setRestoreError(msg);
+          setRestoreDismissed(false);
+        }
       }
     } finally {
       if (seq === requestSeqRef.current) {
@@ -478,6 +558,7 @@ export default function IndependentProjectChatWorkspace() {
       setNotifications(list);
       setUserProfile(pRes?.profile || {});
       const savedPr = pRes?.preferences || {};
+      accountPrefsRef.current = savedPr;
       setAccountPrefs(savedPr);
 
       const resumesList = rRes?.resumes || [];
@@ -487,23 +568,31 @@ export default function IndependentProjectChatWorkspace() {
         setAccountResumeName(origRes.file_name || "Resume uploaded");
       }
 
-      if (!convId && (savedPr.target_roles?.length || savedPr.preferred_locations?.length || savedPr.preferred_industries?.length)) {
-        setPreferences((prev: any) => (Object.keys(prev || {}).length ? prev : savedPr));
-        setSelRoles((prev) => (prev.length ? prev : savedPr.target_roles || []));
-        setSelLocs((prev) => (prev.length ? prev : savedPr.preferred_locations || []));
-        setSelIndustries((prev) => (prev.length ? prev : savedPr.preferred_industries || []));
-        setSelExp((prev) => (prev === "entry" && savedPr.experience_level ? savedPr.experience_level : prev));
-        setSelWorkMode((prev) => (prev === "any" && savedPr.work_mode ? savedPr.work_mode : prev));
+      if (
+        savedPr.target_roles?.length ||
+        savedPr.preferred_locations?.length ||
+        savedPr.preferred_industries?.length ||
+        savedPr.work_modes?.length
+      ) {
+        setPreferences(savedPr);
+        setSelRoles(savedPr.target_roles || []);
+        setSelLocs(savedPr.preferred_locations || []);
+        setSelIndustries(savedPr.preferred_industries || []);
+        setSelExp(savedPr.experience_level || "entry");
+        const wms: string[] = Array.isArray(savedPr.work_modes) && savedPr.work_modes.length
+          ? savedPr.work_modes.map((w: any) => String(w).trim()).filter((w: string) => w && w.toLowerCase() !== "any")
+          : savedPr.work_mode && String(savedPr.work_mode).toLowerCase() !== "any"
+          ? [String(savedPr.work_mode)]
+          : [];
+        setSelWorkModes(wms);
         if (Array.isArray(savedPr.employment_types) && savedPr.employment_types.length) {
           setSelEmpTypes(savedPr.employment_types);
         }
-        if (savedPr.salary_min) setSalaryMin(savedPr.salary_min);
-        if (savedPr.salary_max) setSalaryMax(savedPr.salary_max);
+        setSalaryMin(savedPr.salary_min || "");
+        setSalaryMax(savedPr.salary_max || "");
       }
 
-      if (!userEditedCommandRef.current && messages.length === 0) {
-        setCommand(buildSmartDefaultPrompt(savedPr, origRes));
-      }
+      syncPromptFromPrefs(savedPr, origRes, messages.length === 0);
 
       if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
         for (const n of list) {
@@ -520,12 +609,17 @@ export default function IndependentProjectChatWorkspace() {
     } catch {
       // silent background profile/notif sync
     }
-  }, [convId, messages.length]);
+  }, [messages.length, syncPromptFromPrefs]);
 
   useEffect(() => {
     fetchNotificationsAndProfile();
     const timer = setInterval(fetchNotificationsAndProfile, 45000);
-    return () => clearInterval(timer);
+    const onFocus = () => fetchNotificationsAndProfile();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
   }, [fetchNotificationsAndProfile]);
 
   useEffect(() => {
@@ -561,7 +655,7 @@ export default function IndependentProjectChatWorkspace() {
             skills: preferences?.skills || resume?.structured_data?.skills || [],
             location: loc,
             experience_level: preferences?.experience_level || selExp || "entry",
-            work_mode: preferences?.work_mode || selWorkMode || "any",
+            work_mode: preferences?.work_mode || (selWorkModes.length === 1 ? selWorkModes[0].toLowerCase() : "any"),
             employment_type: (preferences?.employment_type || selEmpTypes[0] || "full-time").toLowerCase(),
             interval_minutes: intervalMinutes,
             enabled: true,
@@ -598,7 +692,7 @@ export default function IndependentProjectChatWorkspace() {
             skills: preferences?.skills || resume?.structured_data?.skills || [],
             location: loc,
             experience_level: preferences?.experience_level || selExp || "entry",
-            work_mode: preferences?.work_mode || selWorkMode || "any",
+            work_mode: preferences?.work_mode || (selWorkModes.length === 1 ? selWorkModes[0].toLowerCase() : "any"),
             employment_type: (preferences?.employment_type || selEmpTypes[0] || "full-time").toLowerCase(),
             interval_minutes: 60,
             enabled: true,
@@ -725,10 +819,13 @@ export default function IndependentProjectChatWorkspace() {
   const confirmPreferencesAndSearch = async (autoSearch = false) => {
     const roles = customRole.trim() ? Array.from(new Set([...selRoles, customRole.trim()])) : selRoles;
     const locs = customLoc.trim() ? Array.from(new Set([...selLocs, customLoc.trim()])) : selLocs;
+    const inds = customIndustry.trim() ? Array.from(new Set([...selIndustries, customIndustry.trim()])) : selIndustries;
     if (!roles.length) {
       setError("Please choose or enter at least one target job role.");
       return;
     }
+    const cleanWms = selWorkModes.map((m) => m.trim()).filter((m) => m && m.toLowerCase() !== "any");
+    const singleWm = cleanWms.length === 1 ? cleanWms[0].toLowerCase() : "any";
     const composedSalary =
       salaryMin.trim() || salaryMax.trim()
         ? `${salaryMin.trim() || "Open"} - ${salaryMax.trim() || "Open"}`
@@ -740,10 +837,10 @@ export default function IndependentProjectChatWorkspace() {
         target_roles: roles,
         skills: resume?.structured_data?.skills || accountPrefs?.skills || [],
         preferred_locations: locs,
-        preferred_industries: selIndustries,
+        preferred_industries: inds,
         experience_level: selExp,
-        work_mode: selWorkMode,
-        work_modes: selWorkMode === "any" ? [] : [selWorkMode],
+        work_mode: singleWm,
+        work_modes: cleanWms,
         employment_type: (selEmpTypes[0] || "Full-time").toLowerCase(),
         employment_types: selEmpTypes,
         expected_salary: composedSalary,
@@ -759,17 +856,20 @@ export default function IndependentProjectChatWorkspace() {
         }),
       });
       const savedPrefs = res?.preferences || payload;
+      accountPrefsRef.current = savedPrefs;
       setAccountPrefs(savedPrefs);
       setPreferences(savedPrefs);
+      setSelRoles(savedPrefs.target_roles || roles);
+      setSelLocs(savedPrefs.preferred_locations || locs);
+      setSelIndustries(savedPrefs.preferred_industries || inds);
       setCustomRole("");
       setCustomLoc("");
+      setCustomIndustry("");
       setShowPrefCard(false);
       if (cid) {
         await loadConversation(cid, true);
       }
-      if (!userEditedCommandRef.current && messages.length === 0) {
-        setCommand(buildSmartDefaultPrompt(savedPrefs, resume));
-      }
+      syncPromptFromPrefs(savedPrefs, resume, messages.length === 0);
       setNotice("Preferences saved cleanly and applied to your job search prompt.");
       notifyWorkflowRefresh();
       if (autoSearch) {
@@ -806,8 +906,10 @@ export default function IndependentProjectChatWorkspace() {
       setCommand("");
     }
     const lowCmd = text.toLowerCase();
-    if (lowCmd.includes("find") || lowCmd.includes("job")) setActiveAgentLabel("Job Hunter & Job Matcher (India-First Search)");
-    else if (lowCmd.includes("analyze")) setActiveAgentLabel("Resume Analysis Agent");
+    if (lowCmd.includes("find") || lowCmd.includes("job") || lowCmd.includes("search")) {
+      setActiveAgentLabel("Job Hunter & Job Matcher (India-First Search)");
+      setLastSearchCmd(text);
+    } else if (lowCmd.includes("analyze")) setActiveAgentLabel("Resume Analysis Agent");
     else if (lowCmd.includes("research")) setActiveAgentLabel("Company & Referral Researcher");
     else if (lowCmd.includes("customize")) setActiveAgentLabel("Resume Customization Agent");
     else if (lowCmd.includes("outreach") || lowCmd.includes("email")) setActiveAgentLabel("Outreach Agent");
@@ -844,8 +946,14 @@ export default function IndependentProjectChatWorkspace() {
         setLastFailedCmd(text);
         setError(res.action_data.error);
       }
-      if (res?.action_data?.intent === "find_jobs" || res?.action_data?.intent === "filter_jobs") setTab("jobs");
-      else if (res?.action_data?.intent === "hr_radar_discover" || res?.action_data?.intent === "hr_radar_analyze") setTab("hr_radar");
+      if (res?.action_data?.intent === "find_jobs" || res?.action_data?.intent === "filter_jobs") {
+        setLastSearchMeta({
+          requestedLimit: Number(res?.action_data?.batch_summary?.requested_limit || 20),
+          excludedCount: Number(res?.action_data?.excluded_jobs?.length || res?.action_data?.batch_summary?.excluded_count || 0),
+          zeroResults: Boolean(res?.action_data?.zero_results) || (Number(res?.action_data?.jobs_count ?? 0) === 0),
+        });
+        setTab("jobs");
+      } else if (res?.action_data?.intent === "hr_radar_discover" || res?.action_data?.intent === "hr_radar_analyze") setTab("hr_radar");
       else if (res?.action_data?.intent === "batch_prepare_top") setTab("tracker");
       else if (res?.action_data?.intent === "research_companies") setTab("contacts");
       else if (res?.action_data?.intent === "customize_resume") setTab("customized");
@@ -1392,6 +1500,7 @@ export default function IndependentProjectChatWorkspace() {
               type="button"
               onClick={() => {
                 userEditedCommandRef.current = true;
+                setUserEditedCommand(true);
                 setCommand(sugg);
               }}
               className="px-2.5 py-1 rounded-lg bg-[#141414] hover:bg-[#191919] border border-[#292929] hover:border-[#E8D27D]/45 text-[11px] text-[#A1A1AA] hover:text-[#E8D27D] transition-colors cursor-pointer"
@@ -1403,14 +1512,48 @@ export default function IndependentProjectChatWorkspace() {
             type="button"
             onClick={() => {
               userEditedCommandRef.current = false;
-              setCommand(buildSmartDefaultPrompt(preferences?.target_roles?.length ? preferences : accountPrefs, resume));
+              setUserEditedCommand(false);
+              setPromptOutOfSync(false);
+              const nextP = buildSmartDefaultPrompt(preferences?.target_roles?.length ? preferences : accountPrefs, resume);
+              lastAutoPromptRef.current = nextP;
+              setCommand(nextP);
             }}
             className="px-2.5 py-1 rounded-lg bg-[#141414] hover:bg-[#191919] border border-[#292929] text-[11px] text-[#E8D27D] cursor-pointer"
           >
-            Reset Smart Prompt
+            {promptOutOfSync ? "Sync to Updated Preferences" : "Reset Smart Prompt"}
           </button>
         </div>
       )}
+
+      {(() => {
+        const effectivePrefs = preferences?.target_roles?.length || preferences?.preferred_locations?.length ? preferences : accountPrefs;
+        const badges = formatSavedPreferencesBadges(effectivePrefs);
+        if (badges.length === 0 && !userEditedCommand) return null;
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-1.5 rounded-xl bg-[#121212] border border-[#262626] text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span className="text-[#71717A] shrink-0 font-medium">Saved Preferences:</span>
+              {badges.map((b) => (
+                <span key={b.label} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#191919] border border-[#292929] text-[#A1A1AA] max-w-[220px] truncate">
+                  <strong className="text-[#E8D27D] font-medium">{b.label}:</strong> {b.value}
+                </span>
+              ))}
+              {userEditedCommand && (
+                <span className="px-2 py-0.5 rounded-md bg-[#28230F] border border-[#E8D27D]/30 text-[#E8D27D]">
+                  Manual edit preserved
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowPrefCard(true)}
+              className="text-[#E8D27D] hover:underline shrink-0 cursor-pointer"
+            >
+              Edit
+            </button>
+          </div>
+        );
+      })()}
 
       <div className="rounded-2xl bg-[#161616] border border-[#292929] cp-surface-sheen focus-within:border-[#E8D27D]/60 focus-within:shadow-[0_0_0_1px_rgba(232,210,125,0.2)] px-4 py-3 transition-all duration-200">
         <textarea
@@ -1418,6 +1561,7 @@ export default function IndependentProjectChatWorkspace() {
           value={command}
           onChange={(e) => {
             userEditedCommandRef.current = true;
+            setUserEditedCommand(true);
             setCommand(e.target.value);
           }}
           onKeyDown={(e) => {
@@ -1662,21 +1806,43 @@ export default function IndependentProjectChatWorkspace() {
         </div>
       )}
 
-      {restoringHistory && (
-        <div className="mt-3 px-3.5 py-2.5 rounded-xl bg-[#141414] border border-[#292929] text-xs text-[#A1A1AA] flex items-center gap-2.5 cp-toast-enter">
-          <Loader2 className="w-3.5 h-3.5 text-[#E8D27D] animate-spin shrink-0" />
-          <span className="leading-relaxed">
-            Welcome back! We&apos;re restoring your previous CareerPilot workspace. This may take a little longer on our free hosting plan. You can continue exploring your dashboard while we load your conversations.
-          </span>
+      {restoringHistory && !restoreDismissed && (
+        <div className="mt-2 h-9 sm:h-10 px-3 rounded-lg bg-[#141414]/90 border border-[#292929] text-xs text-[#A1A1AA] flex items-center justify-between gap-2 cp-toast-enter">
+          <div className="flex items-center gap-2 min-w-0">
+            <Loader2 className="w-3.5 h-3.5 text-[#E8D27D] animate-spin shrink-0" />
+            <span className="truncate">Restoring workspace… Free hosting may take a moment.</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRestoreDismissed(true)}
+            aria-label="Dismiss restoring notice"
+            className="p-1 rounded text-[#71717A] hover:text-[#F5F5F5] shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
-      {restoreError && !restoringHistory && (
-        <div className="mt-3 px-3.5 py-2.5 rounded-xl bg-[#261616] border border-[#492727] text-xs text-[#E28A8A] flex flex-wrap items-center justify-between gap-2 cp-toast-enter">
-          <span>{restoreError}</span>
-          <SecondaryButton onClick={() => loadConversation(convId || undefined)} className="!py-1 !px-2.5">
-            <RefreshCw className="w-3 h-3" /> Retry Restore
-          </SecondaryButton>
+      {restoreError && !restoringHistory && !restoreDismissed && (
+        <div className="mt-2 min-h-[38px] px-3 py-1.5 rounded-lg bg-[#261616] border border-[#492727] text-xs text-[#E28A8A] flex items-center justify-between gap-2 cp-toast-enter">
+          <span className="truncate">{restoreError}</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => loadConversation(convId || undefined)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#28230F] border border-[#E8D27D]/40 text-[11px] font-medium text-[#E8D27D] cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" /> Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => setRestoreDismissed(true)}
+              aria-label="Dismiss restore error"
+              className="p-0.5 text-[#E28A8A]/80 hover:text-[#E28A8A] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -1771,6 +1937,12 @@ export default function IndependentProjectChatWorkspace() {
                   {ind}
                 </button>
               ))}
+              <input
+                value={customIndustry}
+                onChange={(e) => setCustomIndustry(e.target.value)}
+                placeholder="+ Custom industry"
+                className="px-3 py-1 rounded-full text-xs bg-[#1B1B1B] border border-[#292929] text-[#F5F5F5] w-32 focus:outline-none"
+              />
             </div>
           </div>
 
@@ -1805,9 +1977,25 @@ export default function IndependentProjectChatWorkspace() {
               ))}
             </div>
             <div className="flex flex-wrap gap-1">
-              {WORK_MODE_OPTIONS.map((m) => (
-                <button key={m.id} type="button" onClick={() => setSelWorkMode(m.id)} className={`px-2 py-1 rounded border cursor-pointer ${selWorkMode === m.id ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/45" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"}`}>{m.label}</button>
-              ))}
+              {WORK_MODE_OPTIONS.map((m) => {
+                const isAny = m.id === "any";
+                const active = isAny
+                  ? selWorkModes.length === 0
+                  : selWorkModes.some((x) => x.toLowerCase() === m.id || x.toLowerCase() === m.label.toLowerCase());
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      if (isAny) setSelWorkModes([]);
+                      else setSelWorkModes((p) => (active ? p.filter((x) => x.toLowerCase() !== m.id && x.toLowerCase() !== m.label.toLowerCase()) : [...p, m.label]));
+                    }}
+                    className={`px-2 py-1 rounded border cursor-pointer ${active ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/45" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"}`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
             </div>
             <div className="flex flex-wrap gap-1">
               {EMPLOYMENT_TYPE_OPTIONS.map((jt) => {
@@ -2179,6 +2367,17 @@ export default function IndependentProjectChatWorkspace() {
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
+                  <SecondaryButton
+                    onClick={() =>
+                      sendCommand(
+                        lastSearchCmd || buildSmartDefaultPrompt(preferences?.target_roles?.length ? preferences : accountPrefs, resume),
+                        convId || undefined
+                      )
+                    }
+                    disabled={sending}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-[#E8D27D]" /> Retry Search
+                  </SecondaryButton>
                   <SecondaryButton onClick={() => sendCommand("Find the latest 50 fresher jobs")} disabled={sending}>
                     <Sparkles className="w-3.5 h-3.5 text-[#E8D27D]" /> Find 50 Fresher Jobs
                   </SecondaryButton>
@@ -2317,10 +2516,91 @@ export default function IndependentProjectChatWorkspace() {
                 ))}
               </div>
             )}
-            {jobs.length === 0 && !sending ? (
-              <div className="rounded-xl border border-dashed border-[#292929] p-8 text-center text-xs text-[#A1A1AA]">
-                No jobs searched in this conversation yet. Ask CareerPilot below or click &ldquo;Preferences&rdquo; to search.
+            {jobs.length > 0 && !sending && ((lastSearchMeta && jobs.length < lastSearchMeta.requestedLimit) || sourceStatuses.some((s) => !String(s.status || "").startsWith("Successfully"))) && (
+              <div className="px-3.5 py-2 rounded-xl bg-[#141414] border border-[#292929] text-[11px] text-[#A1A1AA] flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Showing <strong className="text-[#F5F5F5]">{jobs.length}</strong> verified matching jobs
+                  {lastSearchMeta && jobs.length < lastSearchMeta.requestedLimit ? ` (fewer than ${lastSearchMeta.requestedLimit} requested currently available after eligibility checks)` : ""}.{" "}
+                  {sourceStatuses.filter((s) => !String(s.status || "").startsWith("Successfully")).length > 0 && (
+                    <span className="text-[#DDBB72]">
+                      Restricted/rate-limited sources:{" "}
+                      {sourceStatuses
+                        .filter((s) => !String(s.status || "").startsWith("Successfully"))
+                        .map((s) => `${s.source} (${s.status})`)
+                        .slice(0, 4)
+                        .join(", ")}
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowSourcesTable(true)}
+                  className="text-[#E8D27D] hover:underline shrink-0 cursor-pointer"
+                >
+                  View Source Details
+                </button>
               </div>
+            )}
+
+            {jobs.length === 0 && !sending ? (
+              sourceStatuses.length > 0 ? (
+                <div className="rounded-xl border border-[#492727] bg-[#191212] p-6 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-semibold text-[#E28A8A]">No matching live jobs found</h3>
+                      <p className="text-[#A1A1AA] mt-1">
+                        {lastSearchMeta?.excludedCount
+                          ? `${lastSearchMeta.excludedCount} scanned listings were filtered out by location, role, or experience rules, and some portals are currently restricted or rate-limited.`
+                          : "No eligible openings matched all active filters across accessible sources right now."}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <PrimaryButton
+                        onClick={() =>
+                          sendCommand(
+                            lastSearchCmd || buildSmartDefaultPrompt(preferences?.target_roles?.length ? preferences : accountPrefs, resume),
+                            convId || undefined
+                          )
+                        }
+                        disabled={sending}
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" /> Retry Search
+                      </PrimaryButton>
+                      <SecondaryButton onClick={() => setShowPrefCard(true)}>
+                        <SlidersHorizontal className="w-3.5 h-3.5 text-[#E8D27D]" /> Adjust Preferences
+                      </SecondaryButton>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {sourceStatuses.slice(0, 8).map((s: any, si: number) => (
+                      <span key={si} className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#141414] border border-[#292929] text-[11px] text-[#A1A1AA]">
+                        <span>{s.source}:</span>
+                        <span className={String(s.status || "").startsWith("Successfully") ? "text-[#86B99A]" : "text-[#DDBB72]"}>{s.status}</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-[#292929] p-8 text-center space-y-3 text-xs text-[#A1A1AA]">
+                  <p>No jobs searched in this conversation yet. Use the smart prompt in Chat or click below to search with your saved preferences.</p>
+                  <div className="flex flex-wrap justify-center gap-2">
+                    <PrimaryButton
+                      onClick={() =>
+                        sendCommand(
+                          buildSmartDefaultPrompt(preferences?.target_roles?.length ? preferences : accountPrefs, resume),
+                          convId || undefined
+                        )
+                      }
+                      disabled={sending}
+                    >
+                      <Sparkles className="w-3.5 h-3.5" /> Search Saved Preferences
+                    </PrimaryButton>
+                    <SecondaryButton onClick={() => setShowPrefCard(true)}>
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-[#E8D27D]" /> Edit Preferences
+                    </SecondaryButton>
+                  </div>
+                </div>
+              )
             ) : (
               groupedTiers.map((tier) => (
                 <div key={tier.key} className="space-y-2.5">
@@ -2329,6 +2609,13 @@ export default function IndependentProjectChatWorkspace() {
                   </h3>
                   {tier.items.map((j) => {
                     const isExp = expandedJobId === j.id;
+                    const scoreCalculated = j.match_breakdown?.score_calculated !== false && typeof j.match_score === "number" && j.match_score > 0;
+                    const validSalary =
+                      j.salary &&
+                      !/^(unavailable|not specified|n\/a|open|-)$/i.test(String(j.salary).trim())
+                        ? String(j.salary).trim()
+                        : "";
+                    const hasValidUrl = typeof j.application_url === "string" && j.application_url.startsWith("http");
                     const initials = (j.company || "CP")
                       .split(/\s+/)
                       .filter(Boolean)
@@ -2354,14 +2641,22 @@ export default function IndependentProjectChatWorkspace() {
                               <div className="w-9 h-9 rounded-xl bg-[#191919] border border-[#292929] flex items-center justify-center text-[11px] font-semibold text-[#E8D27D] shadow-[inset_0_1px_0_rgba(240,223,160,0.08)]">
                                 {initials}
                               </div>
-                              <MatchScoreRing score={j.match_score ?? 0} size={40} />
+                              {scoreCalculated ? (
+                                <MatchScoreRing score={j.match_score ?? 0} size={40} />
+                              ) : (
+                                <div className="px-2 py-1 rounded-lg bg-[#191919] border border-[#292929] text-[10px] text-[#A1A1AA]">
+                                  Unscored
+                                </div>
+                              )}
                             </div>
                             <div className="min-w-0 space-y-1.5">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="text-sm font-semibold text-[#F5F5F5]">{j.title}</span>
-                                <span className="px-2 py-0.5 rounded bg-[#28230F] border border-[#E8D27D]/25 text-[#E8D27D] text-[10px] font-semibold">
-                                  {j.match_breakdown?.priority_tier || j.match_category}
-                                </span>
+                                {scoreCalculated && (j.match_breakdown?.priority_tier || j.match_category) && (
+                                  <span className="px-2 py-0.5 rounded bg-[#28230F] border border-[#E8D27D]/25 text-[#E8D27D] text-[10px] font-semibold">
+                                    {j.match_breakdown?.priority_tier || j.match_category}
+                                  </span>
+                                )}
                                 {(j.match_breakdown?.v2_meta?.eligibility_code) && (
                                   <span className="px-2 py-0.5 rounded bg-[#191919] border border-[#292929] text-[10px] text-[#86B99A]">
                                     {j.match_breakdown.v2_meta.eligibility_code}
@@ -2383,7 +2678,7 @@ export default function IndependentProjectChatWorkspace() {
                                 </span>
                                 {j.experience_required && <span>Exp: {j.experience_required}</span>}
                                 {j.posted_date && <span>Posted: {j.posted_date}</span>}
-                                {j.salary && <span className="text-[#86B99A]">{j.salary}</span>}
+                                {validSalary && <span className="text-[#86B99A]">{validSalary}</span>}
                                 <span className="px-1.5 py-0.5 rounded bg-[#191919] border border-[#292929]">{j.source}</span>
                               </div>
                               {(j.matching_skills || []).length > 0 && (
@@ -2468,14 +2763,20 @@ export default function IndependentProjectChatWorkspace() {
                             >
                               Copy LinkedIn DM
                             </button>
-                            <a
-                              href={j.application_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#E8D27D] hover:bg-[#F0DFA0] text-[#090909] text-[11px] font-semibold transition-all duration-150 active:scale-[0.97]"
-                            >
-                              Apply <ExternalLink className="w-3 h-3" />
-                            </a>
+                            {hasValidUrl ? (
+                              <a
+                                href={j.application_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#E8D27D] hover:bg-[#F0DFA0] text-[#090909] text-[11px] font-semibold transition-all duration-150 active:scale-[0.97]"
+                              >
+                                Apply <ExternalLink className="w-3 h-3" />
+                              </a>
+                            ) : (
+                              <span className="px-2.5 py-1 rounded-lg bg-[#191919] border border-[#292929] text-[11px] text-[#71717A]">
+                                Link unavailable
+                              </span>
+                            )}
                           </div>
                         </div>
                         {isExp && (

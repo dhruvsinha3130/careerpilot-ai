@@ -50,32 +50,29 @@ export const ROLE_CATEGORIES: RoleCategory[] = [
 export const ALL_PRESET_ROLES: string[] = ROLE_CATEGORIES.flatMap((c) => c.roles);
 
 export const INDUSTRY_OPTIONS: string[] = [
-  "Information Technology (IT)",
+  "Information Technology",
   "Software & SaaS",
   "Artificial Intelligence",
-  "Banking & Financial Services",
+  "Banking",
   "Finance & FinTech",
   "Accounting",
-  "Marketing & Digital Marketing",
-  "Advertising",
+  "Marketing",
+  "Digital Marketing",
   "Business Operations",
   "Operations & Supply Chain",
   "Consulting",
   "E-commerce",
-  "Healthcare & HealthTech",
-  "Education & EdTech",
-  "Telecommunications",
+  "Healthcare",
+  "Education",
   "Manufacturing",
   "Retail",
-  "Government & Public Sector",
+  "Telecommunications",
   "Startups",
 ];
 
 export const LOCATION_OPTIONS: string[] = [
   "Pan India",
-  "Remote – India",
-  "Hybrid",
-  "On-site",
+  "Remote India",
   "Bengaluru",
   "Hyderabad",
   "Pune",
@@ -128,7 +125,7 @@ export const QUICK_PROMPT_SUGGESTIONS: string[] = [
 ];
 
 export const DEFAULT_FALLBACK_PROMPT =
-  "@CareerPilot Find 20 relevant entry-level and fresher-friendly job opportunities in India based on my uploaded resume and saved preferences. Prioritize Python Developer, AI/ML Engineer, AI Engineer, AI Solution Development, Machine Learning Engineer, and Full Stack Developer roles. Match jobs against my skills and experience, show the best matches first, and include job descriptions, company names, locations, salary information where available, and direct application links. If exact matches are unavailable, suggest closely related opportunities.";
+  "@CareerPilot Find 20 relevant entry-level and fresher-friendly job opportunities in India based on my uploaded resume and saved preferences. Prioritize Python Developer, AI/ML Engineer, AI Engineer, AI Solution Developer, Machine Learning Engineer, and Full Stack Developer roles. Rank jobs against my skills and experience, show the best matches first, and include job descriptions, company names, locations, salary information where available, and direct application links. If exact matches are unavailable, suggest closely related opportunities.";
 
 function formatExperiencePhrase(raw?: string): string {
   const val = (raw || "").trim();
@@ -142,6 +139,32 @@ function formatExperiencePhrase(raw?: string): string {
     return match.label;
   }
   return val;
+}
+
+export function formatSavedPreferencesBadges(prefs?: any): { label: string; value: string }[] {
+  if (!prefs) return [];
+  const badges: { label: string; value: string }[] = [];
+  const roles = Array.isArray(prefs.target_roles) ? prefs.target_roles.map((r: any) => String(r).trim()).filter(Boolean) : [];
+  const locs = Array.isArray(prefs.preferred_locations) ? prefs.preferred_locations.map((l: any) => String(l).trim()).filter(Boolean) : [];
+  const industries = Array.isArray(prefs.preferred_industries) ? prefs.preferred_industries.map((i: any) => String(i).trim()).filter(Boolean) : [];
+  const wms: string[] = Array.isArray(prefs.work_modes) && prefs.work_modes.length
+    ? prefs.work_modes.map((w: any) => String(w).trim()).filter((w: string) => w && w.toLowerCase() !== "any")
+    : prefs.work_mode && String(prefs.work_mode).toLowerCase() !== "any"
+    ? [String(prefs.work_mode)]
+    : [];
+  const empTypes: string[] = Array.isArray(prefs.employment_types) && prefs.employment_types.length
+    ? prefs.employment_types.map((e: any) => String(e).trim()).filter(Boolean)
+    : prefs.employment_type
+    ? [String(prefs.employment_type)]
+    : [];
+
+  if (roles.length) badges.push({ label: "Roles", value: roles.slice(0, 4).join(", ") + (roles.length > 4 ? ` +${roles.length - 4}` : "") });
+  if (locs.length) badges.push({ label: "Locations", value: locs.slice(0, 3).join(", ") + (locs.length > 3 ? ` +${locs.length - 3}` : "") });
+  if (industries.length) badges.push({ label: "Industries", value: industries.slice(0, 3).join(", ") + (industries.length > 3 ? ` +${industries.length - 3}` : "") });
+  if (prefs.experience_level) badges.push({ label: "Experience", value: String(prefs.experience_level) });
+  if (wms.length) badges.push({ label: "Work Mode", value: wms.join(", ") });
+  if (empTypes.length) badges.push({ label: "Type", value: empTypes.join(", ") });
+  return badges;
 }
 
 /**
@@ -158,29 +181,41 @@ export function buildSmartDefaultPrompt(prefs?: any, _resume?: any): string {
   const industries: string[] = Array.isArray(prefs?.preferred_industries)
     ? prefs.preferred_industries.map((i: any) => String(i).trim()).filter(Boolean)
     : [];
-  const empTypes: string[] = Array.isArray(prefs?.employment_types) && prefs.employment_types.length
-    ? prefs.employment_types
-    : prefs?.employment_type
-    ? [String(prefs.employment_type)]
+  const workModes: string[] = Array.isArray(prefs?.work_modes) && prefs.work_modes.length
+    ? prefs.work_modes.map((w: any) => String(w).trim()).filter((w: string) => w && w.toLowerCase() !== "any")
+    : prefs?.work_mode && String(prefs.work_mode).toLowerCase() !== "any"
+    ? [String(prefs.work_mode).trim()]
     : [];
+  const empTypes: string[] = Array.isArray(prefs?.employment_types) && prefs.employment_types.length
+    ? prefs.employment_types.map((e: any) => String(e).trim()).filter(Boolean)
+    : prefs?.employment_type
+    ? [String(prefs.employment_type).trim()]
+    : [];
+  const customNotes = String(prefs?.additional_requirements || "").trim();
 
-  if (roles.length === 0 && locs.length === 0 && industries.length === 0) {
+  if (
+    roles.length === 0 &&
+    locs.length === 0 &&
+    industries.length === 0 &&
+    workModes.length === 0 &&
+    !customNotes &&
+    !prefs?.experience_level
+  ) {
     return DEFAULT_FALLBACK_PROMPT;
   }
 
   const expPhrase = formatExperiencePhrase(prefs?.experience_level);
   const locText = locs.length > 0 ? locs.join(", ") : "India";
-  const rolesList = roles.length > 0
-    ? roles
-    : ["Python Developer", "AI/ML Engineer", "AI Engineer", "AI Solution Development", "Machine Learning Engineer", "Full Stack Developer"];
   const rolesStr =
-    rolesList.length > 1
-      ? `${rolesList.slice(0, -1).join(", ")}, and ${rolesList[rolesList.length - 1]}`
-      : rolesList[0];
+    roles.length > 1
+      ? `${roles.slice(0, -1).join(", ")}, and ${roles[roles.length - 1]}`
+      : roles.length === 1
+      ? roles[0]
+      : "my target";
 
   const extraParts: string[] = [];
-  if (prefs?.work_mode && prefs.work_mode !== "any") {
-    extraParts.push(`work mode: ${prefs.work_mode}`);
+  if (workModes.length > 0) {
+    extraParts.push(`work mode: ${workModes.join(", ")}`);
   }
   if (empTypes.length > 0) {
     extraParts.push(`employment type: ${empTypes.join(", ")}`);
@@ -195,8 +230,11 @@ export function buildSmartDefaultPrompt(prefs?: any, _resume?: any): string {
   if (salaryStr) {
     extraParts.push(`salary expectation: ${salaryStr}`);
   }
+  if (customNotes) {
+    extraParts.push(`requirements: ${customNotes}`);
+  }
 
   const filterClause = extraParts.length > 0 ? ` Filter by ${extraParts.join("; ")}.` : "";
 
-  return `@CareerPilot Find 20 relevant ${expPhrase} job opportunities in ${locText} based on my uploaded resume and saved preferences. Prioritize ${rolesStr} roles.${filterClause} Match jobs against my skills and experience, show the best matches first, and include job descriptions, company names, locations, salary information where available, and direct application links. If exact matches are unavailable, suggest closely related opportunities.`;
+  return `@CareerPilot Find 20 relevant ${expPhrase} job opportunities in ${locText} based on my uploaded resume and saved preferences. Prioritize ${rolesStr} roles.${filterClause} Rank jobs against my skills and experience, show the best matches first, and include job descriptions, company names, locations, salary information where available, and direct application links. If exact matches are unavailable, suggest closely related opportunities.`;
 }

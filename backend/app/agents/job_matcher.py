@@ -3,9 +3,10 @@ import json
 import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
-from ..database import db, unpack_preferences, utc_now
+from ..database import db, merge_effective_preferences, unpack_preferences, utc_now
 from ..services.llm_service import llm_service, LLMNotConfiguredError, LLMQuotaError
 from .job_hunter import (
+    _match_industries,
     analyze_experience_eligibility,
     check_role_eligibility,
     classify_application_route_url,
@@ -332,16 +333,17 @@ def deterministic_match(
     exp_list = profile.get("experience") or []
     intern_list = profile.get("internship_experience") or []
     explicit_mid_senior = any(k in pref_level for k in ("2-3", "2–3", "3-5", "3–5", "mid", "senior", "experienced"))
+    explicit_1_2 = any(k in pref_level for k in ("1-2", "1–2"))
     cand_is_fresher = len(exp_list) == 0 or all("intern" in str(e.get("title", "")).lower() for e in exp_list if isinstance(e, dict))
-    wants_junior = (not explicit_mid_senior) and (
+    wants_junior = (not explicit_mid_senior) and (not explicit_1_2) and (
         cand_is_fresher or any(k in pref_level for k in ("fresher", "entry", "intern", "0", "1", "graduate", "junior"))
     )
     mandatory_fail = bool(
-        wants_junior
-        and (
+        (wants_junior and (
             elig.get("eligibility_code") in ("EXPERIENCE_MANDATORY", "NOT_ELIGIBLE")
             or (elig["min_years_required"] >= 2.5 and not elig["freshers_eligible"])
-        )
+        ))
+        or (explicit_1_2 and elig["min_years_required"] >= 3.5 and not elig["freshers_eligible"])
     )
 
     edu_status, edu_ok = _check_education_fit(profile.get("education") or [], job_text)
@@ -405,6 +407,7 @@ def deterministic_match(
 
     # 6. Location & work mode preference (5%)
     job_loc = (job.get("location") or "").lower()
+    pref_modes_list = [str(m).strip().lower() for m in (prefs.get("work_modes") or []) if str(m).strip() and str(m).strip().lower() != "any"]
     pref_mode = (prefs.get("work_mode") or "any").lower()
     job_mode = (job.get("work_mode") or "").lower()
     if loc_mismatch_fail:
@@ -416,7 +419,7 @@ def deterministic_match(
             loc_score += round(w["location"] * 0.25)
         elif india_elig["is_remote_open_to_india"]:
             loc_score += round(w["location"] * 0.2)
-        if pref_mode in ("any", "") or pref_mode == job_mode:
+        if (not pref_modes_list and pref_mode in ("any", "")) or (pref_mode == job_mode) or (job_mode in pref_modes_list):
             loc_score += round(w["location"] * 0.15)
         loc_score = min(w["location"], loc_score)
         loc_match_label = india_elig["eligibility_label"]
@@ -445,6 +448,11 @@ def deterministic_match(
         why_matches.append(edu_status)
     if not loc_mismatch_fail:
         why_matches.append(f"Location eligible ({loc_match_label})")
+
+    pref_industries = [str(i).strip() for i in (prefs.get("preferred_industries") or []) if str(i).strip()]
+    matched_industries = _match_industries(f"{job.get('company', '')} {title_raw} {desc_raw[:1200]}", pref_industries)
+    if matched_industries:
+        why_matches.append(f"Preferred industry ({', '.join(matched_industries[:2])})")
 
     missing_requirements: List[str] = []
     if loc_mismatch_fail:
@@ -502,6 +510,8 @@ def deterministic_match(
         "eligibility_code": elig.get("eligibility_code", "REQUIREMENT_UNKNOWN"),
         "india_eligibility": india_elig,
         "india_tier": india_tier,
+        "matched_industries": matched_industries,
+        "score_calculated": True,
         "application_route": existing_v2.get("application_route") or classify_application_route_url(job.get("application_url", ""), job.get("source", "")),
         "workflow_stage": wf_stage,
         "stage_a_passed": eligible and not generic_only_match,
@@ -540,6 +550,8 @@ def deterministic_match(
             "why_matches": why_matches,
             "missing_requirements": missing_requirements[:10],
             "final_match_score": total,
+            "score_calculated": True,
+            "matched_industries": matched_industries,
             "v2_meta": v2_meta,
         },
         "why_suitable": " | ".join(why_summary_bits),
@@ -557,8 +569,8 @@ async def score_jobs_for_user(
     resume_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     profile = dict(db.select_one("profiles", id=user_id) or {})
-    raw_prefs = preferences_override if preferences_override is not None else (db.select_one("job_preferences", user_id=user_id) or {})
-    prefs = unpack_preferences(raw_prefs)
+    raw_account_prefs = db.select_one("job_preferences", user_id=user_id) or {}
+    prefs = unpack_preferences(preferences_override if preferences_override is not None else raw_account_prefs)
 
     # Resolve the exact uploaded resume for this conversation / user (never fabricate or silently use stale empty profile)
     target_resume = db.select_one("resumes", id=resume_id, user_id=user_id) if resume_id else None
@@ -566,7 +578,7 @@ async def score_jobs_for_user(
         conv = db.get_conversation(user_id, conversation_id)
         if conv:
             if conv.get("preferences") and preferences_override is None:
-                prefs = {**prefs, **unpack_preferences(conv["preferences"])}
+                prefs = merge_effective_preferences(raw_account_prefs, conv["preferences"])
             rid = conv.get("resume_id") or (conv.get("workflow_state") or {}).get("resume_id")
             if rid:
                 target_resume = db.select_one("resumes", id=rid, user_id=user_id)

@@ -89,6 +89,31 @@ def unpack_preferences(prefs: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def merge_effective_preferences(
+    account_prefs: Optional[Dict[str, Any]],
+    conv_prefs: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Returns effective user preferences, guaranteeing newly saved account preferences
+    are never overwritten by stale per-conversation preference snapshots.
+    """
+    has_acc = bool(account_prefs and (account_prefs.get("target_roles") or account_prefs.get("preferred_locations") or account_prefs.get("updated_at") or account_prefs.get("additional_requirements") or account_prefs.get("experience_level")))
+    has_conv = bool(conv_prefs and (conv_prefs.get("target_roles") or conv_prefs.get("preferred_locations") or conv_prefs.get("updated_at") or conv_prefs.get("additional_requirements") or conv_prefs.get("experience_level")))
+    if not has_acc and not has_conv:
+        return {}
+    acc = unpack_preferences(account_prefs or {})
+    conv = unpack_preferences(conv_prefs or {})
+    if not has_conv:
+        return acc
+    if not has_acc:
+        return conv
+    acc_ts = str(acc.get("updated_at") or "")
+    conv_ts = str(conv.get("updated_at") or "")
+    if conv_ts > acc_ts:
+        return conv
+    return acc
+
+
 def hash_password(password: str, salt: Optional[str] = None) -> str:
     salt = salt or secrets.token_hex(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120000)

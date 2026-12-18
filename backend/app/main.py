@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from .config import settings
-from .database import db, pack_preferences_metadata, unpack_preferences, utc_now
+from .database import db, merge_effective_preferences, pack_preferences_metadata, unpack_preferences, utc_now
 from .models import (
     AnalyzeReplyRequest,
     AuthRequest,
@@ -951,11 +951,12 @@ async def _build_conversation_snapshot(
     if db.active_mode == "supabase":
         async with httpx.AsyncClient(timeout=15.0) as aclient:
             if is_fresh:
-                resumes_all, searches, profile_row, user_settings_raw = await asyncio.gather(
+                resumes_all, searches, profile_row, user_settings_raw, account_prefs_row = await asyncio.gather(
                     db.aselect_all(aclient, "resumes", uid, None, "created_at", True),
                     db.aselect_all(aclient, "saved_searches", uid, None, "created_at", True),
                     db.aselect_one(aclient, "profiles", id=uid),
                     db.aget_user_settings_raw(aclient, uid),
+                    db.aselect_one(aclient, "job_preferences", user_id=uid),
                 )
                 all_msgs, all_jobs, all_comps, all_contacts, all_outreach, all_ivs = [], [], [], [], [], []
             else:
@@ -970,6 +971,7 @@ async def _build_conversation_snapshot(
                     searches,
                     profile_row,
                     user_settings_raw,
+                    account_prefs_row,
                 ) = await asyncio.gather(
                     db.aselect_all(aclient, "chat_messages", uid, None, "created_at", False),
                     db.aselect_all(aclient, "resumes", uid, None, "created_at", True),
@@ -981,6 +983,7 @@ async def _build_conversation_snapshot(
                     db.aselect_all(aclient, "saved_searches", uid, None, "created_at", True),
                     db.aselect_one(aclient, "profiles", id=uid),
                     db.aget_user_settings_raw(aclient, uid),
+                    db.aselect_one(aclient, "job_preferences", user_id=uid),
                 )
         profile_row = profile_row or {}
         user_settings_raw = user_settings_raw or {}
@@ -990,6 +993,7 @@ async def _build_conversation_snapshot(
         searches = db.select_all("saved_searches", user_id=uid, order_by="created_at")
         profile_row = db.select_one("profiles", id=uid) or {}
         user_settings_raw = db.get_user_settings_raw(uid)
+        account_prefs_row = db.select_one("job_preferences", user_id=uid) or {}
     else:
         all_msgs = db.select_all("chat_messages", user_id=uid, order_by="created_at", desc=False)
         resumes_all = db.select_all("resumes", user_id=uid, order_by="created_at")
@@ -1001,6 +1005,7 @@ async def _build_conversation_snapshot(
         searches = db.select_all("saved_searches", user_id=uid, order_by="created_at")
         profile_row = db.select_one("profiles", id=uid) or {}
         user_settings_raw = db.get_user_settings_raw(uid)
+        account_prefs_row = db.select_one("job_preferences", user_id=uid) or {}
 
     conv_msgs_full = [m for m in all_msgs if isinstance(m.get("metadata"), dict) and m["metadata"].get("conversation_id") == cid]
     total_messages = len(conv_msgs_full)
@@ -1074,7 +1079,7 @@ async def _build_conversation_snapshot(
     monitors = list_monitor_profiles(uid, saved_rows=searches)
     conv_monitor = next((m for m in monitors if m.get("conversation_id") == cid), None)
 
-    prefs = conv.get("preferences") or wf.get("preferences") or {}
+    prefs = merge_effective_preferences(account_prefs_row, conv.get("preferences") or wf.get("preferences") or {})
     analysis = wf.get("analysis") or ((conv_resume or {}).get("structured_data") or {}).get("_analysis")
 
     # Enrich jobs with recommended Strategy A-E cleanly inside snapshot
@@ -1189,6 +1194,8 @@ async def update_conversation_endpoint(
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    if isinstance(updates.get("preferences"), dict):
+        updates["preferences"] = {**updates["preferences"], "updated_at": updates["preferences"].get("updated_at") or utc_now()}
     updated = db.update_conversation(user["id"], conv_id, updates)
     if not updated:
         raise HTTPException(status_code=404, detail="Conversation not found.")
@@ -1261,11 +1268,15 @@ async def search_jobs(body: JobSearchRequest, user: Dict[str, Any] = Depends(get
     res = await run_job_hunter(
         user_id=uid,
         role=body.role or "",
+        roles=body.roles or None,
         skills=body.skills,
         location=body.location or "",
         experience_level=body.experience_level or "",
         work_mode=body.work_mode or "",
+        work_modes=body.work_modes or None,
         employment_type=body.employment_type or "",
+        employment_types=body.employment_types or None,
+        industries=body.preferred_industries or None,
         limit=body.limit,
         conversation_id=body.conversation_id,
         exclude_companies=excl_companies,
@@ -1274,15 +1285,22 @@ async def search_jobs(body: JobSearchRequest, user: Dict[str, Any] = Depends(get
     _finish_activity(aid1, uid, "completed", f"Found {res['total_found']} unique live jobs.")
 
     aid2 = _log_activity(uid, "Job Matcher", "Score search results", "running", 60)
+    scored = res["jobs"]
+    resume_missing_notice = ""
     try:
         search_jids = [j["id"] for j in res["jobs"]]
-        scored = await score_jobs_for_user(uid, search_jids, conversation_id=body.conversation_id) if search_jids else []
-        _finish_activity(aid2, uid, "completed", f"Scored {len(scored)} jobs.")
+        if search_jids:
+            scored = await score_jobs_for_user(uid, search_jids, conversation_id=body.conversation_id)
+            _finish_activity(aid2, uid, "completed", f"Scored {len(scored)} jobs.")
+        else:
+            _finish_activity(aid2, uid, "completed", "No jobs returned to score.")
     except ValueError as exc:
-        _finish_activity(aid2, uid, "failed", str(exc))
-        raise HTTPException(status_code=400, detail=str(exc))
+        resume_missing_notice = str(exc)
+        _finish_activity(aid2, uid, "completed", f"Returned {len(scored)} preference-matched jobs (unscored until resume upload).")
 
     res["jobs"] = scored
+    if resume_missing_notice:
+        res["resume_missing_notice"] = resume_missing_notice
     return res
 
 

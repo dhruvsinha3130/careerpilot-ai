@@ -70,7 +70,7 @@ def _heuristic_parse_command(command: str) -> Dict[str, Any]:
     if any(k in low for k in ("prepare applications for", "prepare top")) and re.search(r"\btop\s*\d+", low):
         top_m = re.search(r"\btop\s*(\d+)", low)
         return {"intent": "batch_prepare_top", "params": {"count": min(20, max(1, int(top_m.group(1)) if top_m else 10))}}
-    if ("last 24 hours" in low or "24h" in low or "match score is above" in low or "request a referral" in low or "above 80" in low) and any(k in low for k in ("show", "filter", "list")):
+    if ("last 24 hours" in low or "24h" in low or "match score is above" in low or "request a referral" in low or "above 80" in low) and any(k in low for k in ("show", "filter", "list")) and not any(k in low for k in ("find", "search", "discover", "opportunities", "openings")):
         score_m = re.search(r"(?:above|>=?)\s*(\d{2})", low)
         return {
             "intent": "filter_jobs",
@@ -99,7 +99,7 @@ def _heuristic_parse_command(command: str) -> Dict[str, Any]:
                 "exclude_shown_companies": excl_comp,
             },
         }
-    if any(k in low for k in ("only show", "filter", "exclude jobs", "more than", "less than")) and any(k in low for k in ("remote", "year", "yrs", "experience", "hybrid", "intern", "full")):
+    if any(k in low for k in ("only show", "filter", "exclude jobs", "more than", "less than")) and any(k in low for k in ("remote", "year", "yrs", "experience", "hybrid", "intern", "full")) and not any(k in low for k in ("find", "search", "discover", "opportunities", "openings")):
         max_yrs = None
         ym = re.search(r"more than\s*(\d+)\s*year", low)
         if ym:
@@ -117,52 +117,84 @@ def _heuristic_parse_command(command: str) -> Dict[str, Any]:
     if any(k in low for k in ("interview", "mock interview", "prepare me for", "prepare my interview")):
         comp_m = re.search(r"\b(?:at|for)\s+([a-zA-Z0-9\s.&\-]{2,40})$", command, re.I)
         return {"intent": "interview_prep", "params": {"company_hint": comp_m.group(1).strip() if comp_m else ""}}
-    if any(k in low for k in ("match", "score jobs", "rank jobs")):
-        return {"intent": "match_jobs", "params": {}}
-    if any(k in low for k in ("find", "search", "jobs", "openings", "internships", "hiring", "similar jobs")):
+    if any(k in low for k in ("find", "search", "discover", "look for", "recommend", "jobs", "openings", "internships", "hiring", "similar jobs")):
         # Parse structured long preference-driven prompts (e.g. "Prioritize Python Developer, AI/ML Engineer...") cleanly
+        roles_extracted: List[str] = []
         prio_m = re.search(r"prioritiz(?:e|ing)\s+([^.;\n]+)", command, re.I)
         if prio_m:
             raw_roles = re.sub(r"\broles?\b.*$", "", prio_m.group(1), flags=re.I).strip()
             parts = [re.sub(r"^and\s+", "", p.strip(), flags=re.I) for p in re.split(r",|\band\b", raw_roles) if p.strip()]
-            role = parts[0] if parts else ""
+            roles_extracted = [p for p in parts if p]
+            role = roles_extracted[0] if roles_extracted else ""
         elif "saved preferences" in low or "uploaded resume" in low:
             role = ""
         else:
             role = re.sub(r"@?careerpilot", "", command, flags=re.I)
             role = re.sub(r"\bin\s+[a-zA-Z\s,–-]+?(?=\s+(?:with|for|based|prioritiz|match)|\.|,|$)", " ", role, flags=re.I)
-            role = re.sub(r"\b(find|me|the|latest|more|similar|relevant|friendly|fresher-friendly|requiring|search|for|get|\d+|0[-–]1\s*years?|years?|fresher[s]?|entry[- ]?level|jobs?|job\s+opportunities|opportunities|openings?)\b", " ", role, flags=re.I)
+            role = re.sub(r"\b(find|me|the|latest|more|similar|relevant|friendly|fresher-friendly|requiring|search|for|get|\d+|0[-–]1\s*years?|1[-–]2\s*years?|2[-–]3\s*years?|years?|fresher[s]?|entry[- ]?level|jobs?|job\s+opportunities|opportunities|openings?)\b", " ", role, flags=re.I)
             role = re.sub(r"\s+", " ", role).strip(" .,")
             if len(role.split()) > 5:
                 role = " ".join(role.split()[:4])
 
-        # Clean location extraction that stops cleanly before "based on" / "with" / "for"
+        # Clean location extraction that stops cleanly before "based on" / "with" / "for" / "Filter by"
         clean_loc = ""
-        loc_m2 = re.search(r"\bin\s+([a-zA-Z\s,–-]+?)(?:\s+(?:based\s+on|with|for|prioritiz|match)|\.|$)", command, re.I)
+        loc_m2 = re.search(r"\bin\s+([a-zA-Z\s,–-]+?)(?:\s+(?:based\s+on|with|for|prioritiz|match|filter)|\.|$)", command, re.I)
         if loc_m2:
             clean_loc = loc_m2.group(1).strip().strip(",")
         else:
             clean_loc = loc
         clean_loc = clean_loc.replace("Pan India", "India").replace("Remote – India", "Remote India")
 
-        exp = (
-            "fresher"
-            if any(k in low for k in ("fresher", "0-1", "0–1", "entry", "junior", "graduate"))
-            else ("internship" if "intern" in low else "")
+        if any(k in low for k in ("2-3", "2–3", "3-5", "3–5")):
+            exp = "2-3 years" if any(k in low for k in ("2-3", "2–3")) else "3-5 years"
+        elif any(k in low for k in ("1-2", "1–2")):
+            exp = "1-2 years"
+        elif any(k in low for k in ("fresher", "0-1", "0–1", "entry", "junior", "graduate")):
+            exp = "fresher"
+        elif "intern" in low and "full-time" not in low:
+            exp = "internship"
+        else:
+            exp = ""
+
+        # Work mode parsing: only treat as remote-only when not paired with cities, Pan India, Hybrid, or On-site
+        city_words = (
+            "bengaluru", "bangalore", "hyderabad", "pune", "mumbai", "delhi", "ncr",
+            "noida", "gurugram", "gurgaon", "jaipur", "patna", "kolkata", "chennai",
+            "ahmedabad", "chandigarh", "lucknow", "indore", "kochi", "pan india",
         )
-        wm = "remote" if ("remote" in low and "pan india" not in low) else ""
+        wm_clause_m = re.search(r"work\s*mode[s]?:\s*([^.;\n]+)", command, re.I)
+        wm = ""
+        work_modes_list: List[str] = []
+        if wm_clause_m:
+            raw_wm = [w.strip().lower() for w in wm_clause_m.group(1).split(",") if w.strip()]
+            work_modes_list = raw_wm
+            if len(raw_wm) == 1 and raw_wm[0] != "any":
+                wm = raw_wm[0]
+        elif "remote" in low and not any(c in low for c in city_words) and "hybrid" not in low and "on-site" not in low and "onsite" not in low:
+            wm = "remote"
+        elif "hybrid" in low and "remote" not in low and "on-site" not in low and "onsite" not in low:
+            wm = "hybrid"
+
+        ind_m = re.search(r"target\s+industr(?:y|ies):\s*([^.;\n]+)", command, re.I)
+        industries_extracted = [x.strip() for x in ind_m.group(1).split(",") if x.strip()] if ind_m else []
+
         days_w = 1 if ("24h" in low or "24 hour" in low) else (3 if "latest" in low else None)
         return {
             "intent": "find_jobs",
             "params": {
                 "role": role,
+                "roles": roles_extracted,
                 "location": clean_loc,
                 "count": min(max(count, 5), 55),
                 "experience_level": exp,
                 "work_mode": wm,
+                "work_modes": work_modes_list,
+                "industries": industries_extracted,
                 "posted_within_days": days_w,
             },
         }
+    if any(k in low for k in ("match", "score jobs", "rank jobs")):
+        return {"intent": "match_jobs", "params": {}}
     return {"intent": "general_chat", "params": {}}
 
 
@@ -478,9 +510,12 @@ async def handle_careerpilot_command(
             search_res = await run_job_hunter(
                 user_id=user_id,
                 role=params.get("role") or "",
+                roles=params.get("roles") or None,
                 location=params.get("location") or "",
                 experience_level=params.get("experience_level") or "",
                 work_mode=params.get("work_mode") or "",
+                work_modes=params.get("work_modes") or None,
+                industries=params.get("industries") or None,
                 limit=int(params.get("count") or 20),
                 conversation_id=conv_id or None,
                 exclude_companies=excl_comps,
@@ -490,12 +525,19 @@ async def handle_careerpilot_command(
 
             aid2 = _log_activity(user_id, "Job Matcher", "Score discovered jobs", "running", 65, "Analyzing resume vs job requirements...")
             new_ids = [j["id"] for j in search_res["jobs"]]
-            try:
-                scored = await score_jobs_for_user(user_id, new_ids, conversation_id=conv_id or None)
-                _finish_activity(aid2, user_id, "completed", f"Scored {len(scored)} unique jobs.")
-            except ValueError as resume_err:
-                _finish_activity(aid2, user_id, "failed", str(resume_err))
-                raise ValueError(str(resume_err))
+            scored: List[Dict[str, Any]] = []
+            resume_notice = ""
+            if new_ids:
+                try:
+                    scored = await score_jobs_for_user(user_id, new_ids, conversation_id=conv_id or None)
+                    _finish_activity(aid2, user_id, "completed", f"Scored {len(scored)} unique jobs.")
+                except ValueError as resume_err:
+                    # Keep genuinely discovered jobs visible even if no resume is uploaded yet; mark unscored honestly
+                    resume_notice = str(resume_err)
+                    scored = search_res["jobs"]
+                    _finish_activity(aid2, user_id, "completed", f"Returned {len(scored)} jobs (unscored — upload resume to compute match scores).")
+            else:
+                _finish_activity(aid2, user_id, "completed", "0 matching jobs returned by Job Hunter.")
 
             # Automated connected HR Radar discovery bounded tightly within request budget
             hr_found = 0
@@ -510,7 +552,7 @@ async def handle_careerpilot_command(
                         use_llm=False,
                         allow_company_crawl=False,
                     ),
-                    timeout=10.0,
+                    timeout=6.0,
                 )
                 hr_found = hr_rad.get("relevant_count", 0)
             except Exception:
@@ -521,23 +563,58 @@ async def handle_careerpilot_command(
             except Exception:
                 pass
 
-            strong = sum(1 for j in scored if j.get("match_score", 0) >= 80)
-            good = sum(1 for j in scored if 65 <= j.get("match_score", 0) < 80)
-            conn_lines = [f"- **{s['source']}**: {s['status']} ({s['count']} found)" for s in search_res["source_statuses"]]
+            strong = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and j.get("match_score", 0) >= 80)
+            good = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and 65 <= j.get("match_score", 0) < 80)
+            conn_lines = [f"- **{s['source']}**: {s['status']} ({s.get('discovered', s.get('count', 0))} scanned, {s.get('unique_retained', 0)} retained)" for s in search_res["source_statuses"]]
             loc_str = f" in **{search_res['location']}**" if search_res["location"] else ""
             exp_note = f"\n\n> {search_res['expansion_note']}" if search_res.get("expansion_note") else ""
-            excl_note = f" · {search_res.get('excluded_count', 0)} ineligible (e.g., 3–5+ yr mandatory) excluded" if search_res.get("excluded_count") else ""
-            reply = (
-                f"Job Hunter, Job Matcher & HR Radar completed your discovery for **{search_res['query']}**{loc_str}.\n\n"
-                f"- **Eligible Jobs Found:** {search_res['total_found']} of {search_res.get('requested_limit', 20)} requested "
-                f"({search_res.get('exact_matches_count', search_res['total_found'])} direct, "
-                f"{search_res.get('relaxed_matches_count', 0)} similar, {search_res['duplicates_flagged']} duplicates skipped{excl_note})\n"
-                f"- **HR Radar:** Automatically discovered **{hr_found}** relevant hiring/networking signal(s) in the **HR Radar** tab.\n"
-                f"- **Tiers:** {strong} Strong Matches, {good} Good Matches"
-                f"{exp_note}\n\n"
-                f"**Source Status:**\n" + "\n".join(conn_lines) +
-                "\n\nReview eligible jobs under **Jobs** and automated hiring posts under **HR Radar**."
-            )
+            excl_note = f" · {search_res.get('excluded_count', 0)} ineligible (e.g., 3–5+ yr mandatory or outside India) excluded" if search_res.get("excluded_count") else ""
+            resume_note = f"\n\n> **Note:** {resume_notice} Match scores are hidden until a resume is uploaded." if resume_notice else ""
+
+            if len(scored) == 0:
+                blocked_srcs = [s["source"] for s in search_res["source_statuses"] if not str(s.get("status", "")).startswith("Successfully")]
+                reply = (
+                    f"No matching live jobs were found right now for **{search_res['query']}**{loc_str}.\n\n"
+                    f"- **What happened:** Checked {len(search_res['source_statuses'])} sources ({search_res.get('excluded_count', 0)} scanned listings did not meet current location/role/experience filters"
+                    + (f"; restricted or rate-limited portals: {', '.join(blocked_srcs[:5])}" if blocked_srcs else "")
+                    + ").\n"
+                    f"- **Next steps:** Click **Retry Search** in the Jobs tab, add broader cities like **Bengaluru** / **Remote India** / **Pan India**, or relax strict work-mode/experience filters.\n\n"
+                    f"**Source Status:**\n" + "\n".join(conn_lines)
+                )
+                action_data["zero_results"] = True
+                action_data["retry_recommended"] = True
+                action_data["agent_steps"] = [
+                    {"agent": "Job Hunter", "status": "completed", "detail": f"0 eligible listings matched after checking sources ({search_res.get('excluded_count', 0)} filtered)."},
+                    {"agent": "Job Matcher", "status": "completed", "detail": "Skipped scoring (0 qualifying listings)."},
+                    {"agent": "HR Radar", "status": "completed", "detail": f"Scanned {hr_found} hiring/networking signal(s)."},
+                ]
+            else:
+                req_lim = search_res.get("requested_limit", 20)
+                fewer_note = f" (showing all {len(scored)} verified openings currently available across accessible sources)" if len(scored) < req_lim else ""
+                tier_line = (
+                    f"- **Tiers:** {strong} Strong Matches, {good} Good Matches"
+                    if not resume_notice
+                    else "- **Match Scores:** Pending resume upload (displaying un-scored preference matches)"
+                )
+                reply = (
+                    f"Job Hunter{'' if resume_notice else ', Job Matcher'} & HR Radar finished discovery for **{search_res['query']}**{loc_str}.\n\n"
+                    f"- **Eligible Jobs Found:** {search_res['total_found']} of {req_lim} requested{fewer_note} "
+                    f"({search_res.get('exact_matches_count', search_res['total_found'])} direct, "
+                    f"{search_res.get('relaxed_matches_count', 0)} similar, {search_res['duplicates_flagged']} duplicates skipped{excl_note})\n"
+                    f"- **HR Radar:** Discovered **{hr_found}** relevant hiring/networking signal(s) in the **HR Radar** tab.\n"
+                    f"{tier_line}"
+                    f"{exp_note}{resume_note}\n\n"
+                    f"**Source Status:**\n" + "\n".join(conn_lines) +
+                    "\n\nReview eligible jobs under **Jobs** and automated hiring posts under **HR Radar**."
+                )
+                action_data["zero_results"] = False
+                action_data["agent_steps"] = [
+                    {"agent": "Job Hunter", "status": "completed", "detail": f"Saved {search_res['total_found']} eligible listings ({search_res.get('excluded_count', 0)} senior/ineligible filtered)."},
+                    {"agent": "Job Matcher", "status": "completed", "detail": f"Ranked {len(scored)} jobs against your resume ({strong} Strong, {good} Good)." if not resume_notice else f"Returned {len(scored)} listings (resume required for match scores)."},
+                    {"agent": "HR Radar", "status": "completed", "detail": f"Automatically scanned & matched {hr_found} hiring/networking signal(s)."},
+                    {"agent": "Master Orchestrator", "status": "awaiting_approval", "detail": "Waiting for you to select jobs or approve HR outreach."},
+                ]
+
             action_data["jobs_count"] = len(scored)
             action_data["hr_radar_count"] = hr_found
             action_data["route"] = "/"
@@ -550,12 +627,6 @@ async def handle_careerpilot_command(
                 duplicates_flagged=search_res.get("duplicates_flagged", 0),
                 excluded_count=search_res.get("excluded_count", 0),
             )
-            action_data["agent_steps"] = [
-                {"agent": "Job Hunter", "status": "completed", "detail": f"Saved {search_res['total_found']} eligible listings ({search_res.get('excluded_count', 0)} senior/ineligible filtered)."},
-                {"agent": "Job Matcher", "status": "completed", "detail": f"Ranked {len(scored)} jobs against your resume ({strong} Strong, {good} Good)."},
-                {"agent": "HR Radar", "status": "completed", "detail": f"Automatically scanned & matched {hr_found} hiring/networking signal(s)."},
-                {"agent": "Master Orchestrator", "status": "awaiting_approval", "detail": "Waiting for you to select jobs or approve HR outreach."},
-            ]
             action_data["jobs"] = [_serialize_job_card(j) for j in scored[:50]]
 
         elif intent == "hr_radar_discover":
@@ -715,11 +786,17 @@ async def handle_careerpilot_command(
             action_data["route"] = "/"
 
         elif intent == "match_jobs":
-            aid = _log_activity(user_id, "Job Matcher", command, "running", 40, "Evaluating jobs against your resume...")
-            scored = await score_jobs_for_user(user_id, [j["id"] for j in all_jobs] if conv else None)
-            _finish_activity(aid, user_id, "completed", f"Ranked {len(scored)} jobs.")
-            reply = f"Scored and ranked **{len(scored)}** jobs in this conversation against your uploaded resume and preferences."
-            action_data["route"] = "/"
+            if not all_jobs:
+                reply = "No discovered jobs in this conversation yet to score. Click **Retry Search** or ask CareerPilot to find jobs first."
+                action_data["zero_results"] = True
+                action_data["retry_recommended"] = True
+                action_data["route"] = "/"
+            else:
+                aid = _log_activity(user_id, "Job Matcher", command, "running", 40, "Evaluating jobs against your resume...")
+                scored = await score_jobs_for_user(user_id, [j["id"] for j in all_jobs] if conv else None)
+                _finish_activity(aid, user_id, "completed", f"Ranked {len(scored)} jobs.")
+                reply = f"Scored and ranked **{len(scored)}** jobs in this conversation against your uploaded resume and preferences."
+                action_data["route"] = "/"
 
         elif intent == "research_companies":
             if not target_jobs:

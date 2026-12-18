@@ -46,7 +46,7 @@ export default function JobPreferencesPage() {
   const [indQuery, setIndQuery] = useState("");
   const [indInput, setIndInput] = useState("");
 
-  const [workMode, setWorkMode] = useState("any");
+  const [workModes, setWorkModes] = useState<string[]>([]);
   const [experienceLevel, setExperienceLevel] = useState("entry");
   const [employmentTypes, setEmploymentTypes] = useState<string[]>(["Full-time"]);
   const [salaryMin, setSalaryMin] = useState("");
@@ -64,7 +64,12 @@ export default function JobPreferencesPage() {
         setSkills(pr.skills?.length ? pr.skills : prof.skills || []);
         setLocations(pr.preferred_locations || []);
         setIndustries(pr.preferred_industries || []);
-        setWorkMode(pr.work_mode || "any");
+        const loadedWm: string[] = Array.isArray(pr.work_modes) && pr.work_modes.length
+          ? pr.work_modes.map((w: any) => String(w).trim()).filter((w: string) => w && w.toLowerCase() !== "any")
+          : pr.work_mode && String(pr.work_mode).toLowerCase() !== "any"
+          ? [String(pr.work_mode)]
+          : [];
+        setWorkModes(loadedWm);
         setExperienceLevel(pr.experience_level || "entry");
         const loadedEmp: string[] = Array.isArray(pr.employment_types) && pr.employment_types.length
           ? pr.employment_types
@@ -152,6 +157,8 @@ export default function JobPreferencesPage() {
       return;
     }
 
+    const normalizedWorkModes = workModes.map((m) => m.trim()).filter(Boolean);
+    const singleWorkMode = normalizedWorkModes.length === 1 ? normalizedWorkModes[0].toLowerCase() : "any";
     const composedSalary =
       salaryMin.trim() || salaryMax.trim()
         ? `${salaryMin.trim() || "Open"} - ${salaryMax.trim() || "Open"}`
@@ -171,8 +178,8 @@ export default function JobPreferencesPage() {
           expected_salary: composedSalary,
           salary_min: salaryMin.trim(),
           salary_max: salaryMax.trim(),
-          work_mode: workMode,
-          work_modes: workMode === "any" ? [] : [workMode],
+          work_mode: singleWorkMode,
+          work_modes: normalizedWorkModes,
           employment_type: (employmentTypes[0] || "Full-time").toLowerCase(),
           employment_types: employmentTypes,
           preferred_industries: finalIndustries,
@@ -414,6 +421,22 @@ export default function JobPreferencesPage() {
               <span>Add</span>
             </SecondaryButton>
           </div>
+
+          {industries.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[#222222]">
+              {industries.map((ind) => (
+                <span
+                  key={ind}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#E8D27D]/35 bg-[#28230F] px-2.5 py-1 text-xs text-[#E8D27D]"
+                >
+                  {ind}
+                  <button type="button" onClick={() => toggleItem(ind, industries, setIndustries)} aria-label={`Remove ${ind}`} className="cursor-pointer">
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
         </Card>
 
         {/* C. Location & Work Preferences */}
@@ -479,6 +502,22 @@ export default function JobPreferencesPage() {
                 <span>Add</span>
               </SecondaryButton>
             </div>
+
+            {locations.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[#222222]">
+                {locations.map((loc) => (
+                  <span
+                    key={loc}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#E8D27D]/35 bg-[#28230F] px-2.5 py-1 text-xs text-[#E8D27D]"
+                  >
+                    {loc}
+                    <button type="button" onClick={() => toggleItem(loc, locations, setLocations)} aria-label={`Remove ${loc}`} className="cursor-pointer">
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* D. Experience Level */}
@@ -535,18 +574,25 @@ export default function JobPreferencesPage() {
               <label className="text-xs font-medium text-[#F5F5F5]">Work Arrangement</label>
               <div className="flex flex-wrap gap-1.5">
                 {WORK_MODE_OPTIONS.map((wm) => {
-                  const active = workMode.toLowerCase() === wm.id;
+                  const isAny = wm.id === "any";
+                  const active = isAny
+                    ? workModes.length === 0
+                    : workModes.some((x) => x.toLowerCase() === wm.id || x.toLowerCase() === wm.label.toLowerCase());
                   return (
                     <button
                       key={wm.id}
                       type="button"
-                      onClick={() => setWorkMode(wm.id)}
+                      onClick={() => {
+                        if (isAny) setWorkModes([]);
+                        else toggleItem(wm.label, workModes, setWorkModes);
+                      }}
                       className={`rounded-lg border px-2.5 py-1.5 text-xs transition-colors cursor-pointer ${
                         active
                           ? "border-[#E8D27D]/55 bg-[#28230F] text-[#E8D27D] font-medium"
                           : "border-[#292929] bg-[#191919] text-[#A1A1AA] hover:text-[#F5F5F5]"
                       }`}
                     >
+                      {!isAny && active ? "✓ " : ""}
                       {wm.label}
                     </button>
                   );
