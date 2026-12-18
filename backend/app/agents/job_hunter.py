@@ -1200,7 +1200,7 @@ def _matches_query_terms(query: str, title: str, desc_head: str = "") -> bool:
 
 
 async def _fetch_greenhouse_boards(query: str, location: str, limit: int = 12) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Queries public Greenhouse JSON boards for verified India & Remote-India company career openings."""
+    """Queries public Greenhouse JSON boards without downloading giant HTML blobs for non-matching/international roles."""
     boards = [
         "glance", "groww", "stripe", "databricks", "cloudflare", "rubrik", "gitlab", "datadog",
         "mongodb", "cockroachlabs", "elastic", "coinbase", "scaleai", "anthropic",
@@ -1213,55 +1213,88 @@ async def _fetch_greenhouse_boards(query: str, location: str, limit: int = 12) -
     remote_buckets: List[List[Dict[str, Any]]] = []
     try:
         sem = asyncio.Semaphore(10)
-        async with httpx.AsyncClient(timeout=7.5, headers=HEADERS) as client:
+        async with httpx.AsyncClient(timeout=6.5, headers=HEADERS) as client:
             async def _get_gh(b: str):
                 async with sem:
-                    return await client.get(f"https://boards-api.greenhouse.io/v1/boards/{b}/jobs?content=true")
+                    return await client.get(f"https://boards-api.greenhouse.io/v1/boards/{b}/jobs")
             resps = await asyncio.gather(*[_get_gh(b) for b in boards], return_exceptions=True)
-        for b, r in zip(boards, resps):
-            if isinstance(r, Exception) or getattr(r, "status_code", 0) != 200:
-                continue
-            comp_india: List[Dict[str, Any]] = []
-            comp_remote: List[Dict[str, Any]] = []
-            for item in r.json().get("jobs", []):
-                title = item.get("title", "")
-                loc_name = (item.get("location") or {}).get("name", "")
-                raw_content = item.get("content", "")
-                if not _matches_query_terms(query, title, raw_content[:500]):
+
+            for b, r in zip(boards, resps):
+                if isinstance(r, Exception) or getattr(r, "status_code", 0) != 200:
                     continue
-                desc = clean_html_preserving_sections(raw_content)[:4000]
-                loc_elig = classify_india_eligibility(loc_name, title, desc, "Greenhouse Career Page")
-                if wants_ind and loc_elig["is_international_only"]:
-                    continue
-                row = {
-                    "title": title,
-                    "company": b.title(),
-                    "location": loc_name or "See career page",
-                    "salary": "",
-                    "experience_required": _extract_experience_from_text(desc),
-                    "posted_date": (item.get("updated_at") or "")[:10],
-                    "source": "Greenhouse Career Page",
-                    "application_url": item.get("absolute_url", ""),
-                    "description": desc[:3500],
-                    "employment_type": "Full-time",
-                }
-                if loc_elig["is_india_job"]:
-                    comp_india.append(row)
-                else:
-                    comp_remote.append(row)
-                if len(comp_india) >= per_company_cap and len(comp_remote) >= 2:
-                    break
-            if comp_india:
-                india_buckets.append(comp_india[:per_company_cap])
-            if comp_remote:
-                remote_buckets.append(comp_remote[:3])
-        jobs: List[Dict[str, Any]] = []
-        for buckets in (india_buckets, remote_buckets):
-            max_b = max((len(x) for x in buckets), default=0)
-            for idx in range(max_b):
-                for bk in buckets:
-                    if idx < len(bk) and len(jobs) < limit:
-                        jobs.append(bk[idx])
+                comp_india: List[Dict[str, Any]] = []
+                comp_remote: List[Dict[str, Any]] = []
+                for item in r.json().get("jobs", []):
+                    title = item.get("title", "")
+                    loc_name = (item.get("location") or {}).get("name", "")
+                    loc_elig = classify_india_eligibility(loc_name, title, "", "Greenhouse Career Page")
+                    if wants_ind and loc_elig["is_international_only"]:
+                        continue
+                    if not _matches_query_terms(query, title, ""):
+                        continue
+                    row = {
+                        "id": item.get("id"),
+                        "_board": b,
+                        "title": title,
+                        "company": b.title(),
+                        "location": loc_name or "See career page",
+                        "salary": "",
+                        "experience_required": "",
+                        "posted_date": (item.get("updated_at") or "")[:10],
+                        "source": "Greenhouse Career Page",
+                        "application_url": item.get("absolute_url", ""),
+                        "description": f"{title} at {b.title()} ({loc_name or 'India'}).",
+                        "employment_type": "Full-time",
+                    }
+                    if loc_elig["is_india_job"]:
+                        comp_india.append(row)
+                    else:
+                        comp_remote.append(row)
+                    if len(comp_india) >= per_company_cap and len(comp_remote) >= 2:
+                        break
+                if comp_india:
+                    india_buckets.append(comp_india[:per_company_cap])
+                if comp_remote:
+                    remote_buckets.append(comp_remote[:3])
+
+            jobs: List[Dict[str, Any]] = []
+            for buckets in (india_buckets, remote_buckets):
+                max_b = max((len(x) for x in buckets), default=0)
+                for idx in range(max_b):
+                    for bk in buckets:
+                        if idx < len(bk) and len(jobs) < limit:
+                            jobs.append(bk[idx])
+
+            # Enrich only retained matched jobs with full descriptions (bounded concurrency & timeout)
+            async def _enrich_gh(j: Dict[str, Any]) -> None:
+                jid = j.pop("id", None)
+                brd = j.pop("_board", "")
+                if not jid or not brd:
+                    return
+                try:
+                    async with sem:
+                        dr = await client.get(f"https://boards-api.greenhouse.io/v1/boards/{brd}/jobs/{jid}", timeout=4.5)
+                    if dr.status_code == 200:
+                        raw_c = dr.json().get("content", "")
+                        if raw_c:
+                            desc = clean_html_preserving_sections(raw_c)[:3500]
+                            j["description"] = desc
+                            j["experience_required"] = _extract_experience_from_text(desc)
+                except Exception:
+                    pass
+
+            if jobs:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*[_enrich_gh(j) for j in jobs[:min(14, len(jobs))]], return_exceptions=True),
+                        timeout=5.0,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+                for j in jobs:
+                    j.pop("id", None)
+                    j.pop("_board", None)
+
         return jobs, {
             "source": "Greenhouse Career Pages",
             "status": "connected",
@@ -1286,7 +1319,7 @@ async def _fetch_ashby_boards(query: str, location: str, limit: int = 12) -> Tup
     remote_buckets: List[List[Dict[str, Any]]] = []
     try:
         sem = asyncio.Semaphore(8)
-        async with httpx.AsyncClient(timeout=7.5, headers=HEADERS) as client:
+        async with httpx.AsyncClient(timeout=7.0, headers=HEADERS) as client:
             async def _get_ab(b: str):
                 async with sem:
                     return await client.get(f"https://api.ashbyhq.com/posting-api/job-board/{b}")
@@ -1303,13 +1336,13 @@ async def _fetch_ashby_boards(query: str, location: str, limit: int = 12) -> Tup
                     loc_name = (item["address"].get("postalAddress") or {}).get("addressLocality") or ""
                 if item.get("isRemote") and "remote" not in loc_name.lower():
                     loc_name = f"Remote{', ' + loc_name if loc_name else ''}"
-                raw_desc = item.get("descriptionPlain") or item.get("descriptionHtml") or ""
-                if not _matches_query_terms(query, title, raw_desc[:500]):
-                    continue
-                desc = clean_html_preserving_sections(raw_desc)[:4000]
-                loc_elig = classify_india_eligibility(loc_name, title, desc, "Ashby Career Page")
+                loc_elig = classify_india_eligibility(loc_name, title, "", "Ashby Career Page")
                 if wants_ind and loc_elig["is_international_only"]:
                     continue
+                raw_plain = item.get("descriptionPlain") or ""
+                if not _matches_query_terms(query, title, raw_plain[:400]):
+                    continue
+                desc = (raw_plain or clean_html_preserving_sections(item.get("descriptionHtml") or ""))[:3500]
                 row = {
                     "title": title,
                     "company": b.title(),
@@ -1319,7 +1352,7 @@ async def _fetch_ashby_boards(query: str, location: str, limit: int = 12) -> Tup
                     "posted_date": (item.get("publishedAt") or "")[:10],
                     "source": "Ashby Career Page",
                     "application_url": item.get("applyUrl") or item.get("jobUrl") or "",
-                    "description": desc[:3500],
+                    "description": desc,
                     "employment_type": str(item.get("employmentType") or "Full-time").replace("FullTime", "Full-time"),
                     "work_mode": "Remote" if item.get("isRemote") else _infer_work_mode(desc, loc_name),
                 }
@@ -1443,11 +1476,11 @@ async def _fetch_lever_boards(query: str, location: str, limit: int = 12) -> Tup
                 title = item.get("text", "")
                 cats = item.get("categories") or {}
                 loc_name = cats.get("location") or ""
-                desc = (item.get("descriptionPlain") or item.get("description") or "")[:3500]
-                if not _matches_query_terms(query, title, desc[:500]):
-                    continue
-                loc_elig = classify_india_eligibility(loc_name, title, desc, "Lever")
+                loc_elig = classify_india_eligibility(loc_name, title, "", "Lever")
                 if wants_ind and loc_elig["is_international_only"]:
+                    continue
+                desc = (item.get("descriptionPlain") or item.get("description") or "")[:3500]
+                if not _matches_query_terms(query, title, desc[:400]):
                     continue
                 created_ms = item.get("createdAt")
                 pdate = ""
@@ -1792,7 +1825,7 @@ async def run_job_hunter(
         _check_respectful_platform("Cutshort", f"https://cutshort.io/jobs/{naukri_slug}-jobs"),
     ]
 
-    search_deadline = time.monotonic() + 34.0
+    search_deadline = time.monotonic() + 25.0
 
     async def _step1_boards() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         # When user selects multiple Indian cities, search India broadly in Step 1 so all selected cities are covered

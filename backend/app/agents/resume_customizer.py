@@ -14,6 +14,7 @@ from reportlab.lib.units import inch
 from reportlab.lib import colors
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, HRFlowable
 
+from ..config import settings
 from ..database import db, utc_now
 from ..services.llm_service import llm_service, LLMNotConfiguredError, LLMQuotaError
 
@@ -482,9 +483,9 @@ Description: {(job.get('description') or '')[:2200]}
 
     docx_path = db.save_file_bytes(user_id, f"customized/{resume_id}_v{version_num}.docx", docx_bytes)
 
-    # Convert DOCX via LibreOffice if available on host/Docker, else render layout-matched PDF via ReportLab
+    # Convert DOCX via LibreOffice locally if available; in low-RAM production containers use ReportLab directly to avoid OOM
     pdf_bytes: Optional[bytes] = None
-    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    soffice = None if settings.is_production else (shutil.which("soffice") or shutil.which("libreoffice"))
     if soffice:
         try:
             out_dir = docx_path.rsplit("\\", 1)[0].rsplit("/", 1)[0]
