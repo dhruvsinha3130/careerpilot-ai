@@ -19,7 +19,15 @@ import {
   User,
   X,
 } from "lucide-react";
-import { apiFetch, clearAuthSession, getStoredUser, getToken } from "@/lib/api";
+import {
+  apiFetch,
+  clearAuthSession,
+  ensureFreshAuthSession,
+  getStoredUser,
+  getToken,
+  setAuthSession,
+} from "@/lib/api";
+import { getSupabaseBrowserClient } from "@/lib/supabaseClient";
 import {
   BackendConnectionSnapshot,
   getConnectionSnapshot,
@@ -74,8 +82,10 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     return unsub;
   }, []);
 
+  const isPublicAuthRoute = pathname === "/login" || pathname.startsWith("/auth/");
+
   useEffect(() => {
-    if (pathname === "/login") {
+    if (isPublicAuthRoute) {
       setReady(true);
       return;
     }
@@ -89,13 +99,54 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     const savedId = typeof window !== "undefined" ? localStorage.getItem(ACTIVE_CONV_KEY) || "" : "";
     setActiveConvId(savedId);
 
+    // Proactively refresh expiring tokens without kicking user out on temporary disconnects
+    ensureFreshAuthSession().catch(() => {});
+
     // Automatically verify backend & services upon entering workspace after login/restore
     initializeBackendConnection().then((snap) => {
       if (snap.state === "connected") {
         loadConversations();
       }
     });
-  }, [pathname, router, loadConversations]);
+
+    const keepalive = setInterval(() => {
+      ensureFreshAuthSession().catch(() => {});
+    }, 60000);
+
+    const onFocus = () => {
+      ensureFreshAuthSession().catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
+
+    const sb = getSupabaseBrowserClient();
+    const { data: sub } = sb
+      ? sb.auth.onAuthStateChange((event, session) => {
+          if (event === "TOKEN_REFRESHED" && session?.access_token) {
+            const u = session.user;
+            const prev = getStoredUser();
+            setAuthSession(
+              session.access_token,
+              {
+                id: u?.id || prev?.id || "",
+                email: u?.email || prev?.email || "",
+                full_name: (u?.user_metadata as any)?.full_name || prev?.full_name || "",
+              },
+              {
+                refresh_token: session.refresh_token,
+                expires_in: session.expires_in,
+                expires_at: session.expires_at,
+              }
+            );
+          }
+        })
+      : { data: { subscription: null } };
+
+    return () => {
+      clearInterval(keepalive);
+      window.removeEventListener("focus", onFocus);
+      sub?.subscription?.unsubscribe();
+    };
+  }, [isPublicAuthRoute, router, loadConversations]);
 
   useEffect(() => {
     const onRefresh = () => loadConversations(searchQuery);
@@ -112,7 +163,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     };
   }, [loadConversations, searchQuery]);
 
-  if (pathname === "/login") {
+  if (isPublicAuthRoute) {
     return <>{children}</>;
   }
 

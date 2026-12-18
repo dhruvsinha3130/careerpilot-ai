@@ -803,3 +803,175 @@ def test_jobs_upsert_preserves_id_with_fk_children():
             )
 
 
+def test_auth_resend_cooldown_refresh_and_verify(monkeypatch):
+    import httpx
+    from app.config import settings as app_settings
+    from app.services import auth_service
+
+    auth_service._EMAIL_SEND_TIMESTAMPS.clear()
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+            self.content = b"1"
+
+        def json(self):
+            return self._body
+
+    # 1. Mock GoTrue responses to verify redirect_to, rate-limit mapping, 429 cooldown, and 503 vs 401 behavior without burning real email quota
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            calls.append((url, kwargs))
+            if "/auth/v1/signup" in url:
+                em = kwargs["json"]["email"]
+                if "ratelimit" in em:
+                    return _FakeResp(429, {"error_code": "over_email_send_rate_limit", "msg": "email rate limit exceeded"})
+                return _FakeResp(
+                    200,
+                    {
+                        "user": {"id": str(uuid.uuid4()), "email": em, "identities": [{"id": "id1"}]},
+                        "access_token": None,
+                    },
+                )
+            if "/auth/v1/resend" in url:
+                em = kwargs["json"]["email"]
+                if "ratelimit2" in em:
+                    return _FakeResp(429, {"msg": "For security purposes, you can only request this after 45 seconds."})
+                return _FakeResp(200, {})
+            if "/auth/v1/token?grant_type=password" in url:
+                return _FakeResp(400, {"error_code": "email_not_confirmed", "error_description": "Email not confirmed"})
+            if "/auth/v1/verify" in url:
+                return _FakeResp(
+                    200,
+                    {
+                        "access_token": "tok_verified_123",
+                        "refresh_token": "rt_verified_123",
+                        "expires_in": 3600,
+                        "user": {"id": str(uuid.uuid4()), "email": "verified@example.com", "user_metadata": {"full_name": "Verified User"}},
+                    },
+                )
+            return _FakeResp(400, {"msg": "unexpected"})
+
+        async def get(self, url, **kwargs):
+            if "/auth/v1/user" in url:
+                raise httpx.ReadTimeout("Transient timeout")
+            return _FakeResp(404, {})
+
+    monkeypatch.setattr(auth_service.httpx, "AsyncClient", _FakeAsyncClient)
+    prev_url, prev_anon, prev_srv = app_settings.SUPABASE_URL, app_settings.SUPABASE_ANON_KEY, app_settings.SUPABASE_SERVICE_ROLE_KEY
+    prev_front = app_settings.FRONTEND_URL
+    try:
+        app_settings.SUPABASE_URL = "https://mock.supabase.co"
+        app_settings.SUPABASE_ANON_KEY = "mock-anon-key"
+        app_settings.SUPABASE_SERVICE_ROLE_KEY = "mock-srv-key"
+        app_settings.FRONTEND_URL = "https://careerpilot-ai-mu-pied.vercel.app"
+
+        # Signup passes redirect_to=/auth/callback and starts server dedup/cooldown
+        r_reg = client.post("/api/auth/register", json={"email": "newuser@example.com", "password": "Password123!", "full_name": "New User"})
+        assert r_reg.status_code == 200, r_reg.text
+        assert r_reg.json()["requires_email_confirmation"] is True
+        assert r_reg.json()["cooldown_seconds"] == 60
+        assert calls[0][1]["params"]["redirect_to"] == "https://careerpilot-ai-mu-pied.vercel.app/auth/callback"
+
+        # Immediate repeat resend is blocked cleanly by 60s server cooldown (429) without hitting GoTrue again
+        calls_before = len(calls)
+        r_cd = client.post("/api/auth/resend", json={"email": "newuser@example.com"})
+        assert r_cd.status_code == 429
+        assert r_cd.json()["code"] == "cooldown_active"
+        assert r_cd.json()["retry_after_seconds"] > 0
+        assert len(calls) == calls_before
+
+        # Rate limit response from Supabase is cleanly mapped & enforces cooldown
+        r_rl = client.post("/api/auth/register", json={"email": "ratelimit@example.com", "password": "Password123!"})
+        assert r_rl.status_code == 429
+        assert r_rl.json()["code"] == "email_rate_limit_exceeded"
+        assert r_rl.json()["retry_after_seconds"] == 60
+
+        # Wait seconds extraction on resend rate limit
+        r_rl2 = client.post("/api/auth/resend", json={"email": "ratelimit2@example.com"})
+        assert r_rl2.status_code == 429
+        assert r_rl2.json()["retry_after_seconds"] == 45
+
+        # Unconfirmed login returns 403 email_not_confirmed
+        r_unconf = client.post("/api/auth/login", json={"email": "newuser@example.com", "password": "Password123!"})
+        assert r_unconf.status_code == 403
+        assert r_unconf.json()["code"] == "email_not_confirmed"
+
+        # Callback token_hash verification
+        r_ver = client.post("/api/auth/verify", json={"token_hash": "hash_abc", "type": "signup"})
+        assert r_ver.status_code == 200
+        assert r_ver.json()["verified"] is True
+        assert r_ver.json()["access_token"] == "tok_verified_123"
+        assert r_ver.json()["refresh_token"] == "rt_verified_123"
+
+        # Transient Supabase timeout in verify_token returns 503 (NOT 401 logout!)
+        r_503 = client.get("/api/auth/me", headers={"Authorization": "Bearer not-a-local-jwt"})
+        assert r_503.status_code == 503
+    finally:
+        app_settings.SUPABASE_URL = prev_url
+        app_settings.SUPABASE_ANON_KEY = prev_anon
+        app_settings.SUPABASE_SERVICE_ROLE_KEY = prev_srv
+        app_settings.FRONTEND_URL = prev_front
+        auth_service._EMAIL_SEND_TIMESTAMPS.clear()
+
+    monkeypatch.undo()
+
+    # 2. Live Supabase refresh_token + revoked refresh_token 401 verification
+    if app_settings.supabase_configured:
+        email = f"cp_rt_{uuid.uuid4().hex[:8]}@gmail.com"
+        uid = None
+        try:
+            adm = httpx.post(
+                f"{app_settings.SUPABASE_URL}/auth/v1/admin/users",
+                headers={
+                    "apikey": app_settings.SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {app_settings.SUPABASE_SERVICE_ROLE_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={"email": email, "password": "Password123!", "email_confirm": True, "user_metadata": {"full_name": "Refresh Tester"}},
+                timeout=12.0,
+            )
+            assert adm.status_code in (200, 201), adm.text
+            uid = adm.json()["id"]
+
+            r_login = client.post("/api/auth/login", json={"email": email, "password": "Password123!"})
+            assert r_login.status_code == 200, r_login.text
+            rt = r_login.json().get("refresh_token")
+            assert rt, "Login must return refresh_token for session persistence"
+            assert r_login.json().get("expires_at")
+
+            r_ref = client.post("/api/auth/refresh", json={"refresh_token": rt})
+            assert r_ref.status_code == 200, r_ref.text
+            new_tok = r_ref.json().get("access_token")
+            assert new_tok
+
+            r_me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {new_tok}"})
+            assert r_me.status_code == 200
+
+            r_bad_ref = client.post("/api/auth/refresh", json={"refresh_token": "revoked-invalid-refresh-token"})
+            assert r_bad_ref.status_code == 401
+            assert r_bad_ref.json()["code"] == "refresh_token_invalid"
+        finally:
+            if uid:
+                httpx.delete(
+                    f"{app_settings.SUPABASE_URL}/auth/v1/admin/users/{uid}",
+                    headers={
+                        "apikey": app_settings.SUPABASE_SERVICE_ROLE_KEY,
+                        "Authorization": f"Bearer {app_settings.SUPABASE_SERVICE_ROLE_KEY}",
+                    },
+                    timeout=10.0,
+                )
+
+
+

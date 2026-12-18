@@ -8,6 +8,22 @@ class AuthRequest(BaseModel):
     full_name: Optional[str] = ""
 
 
+class ResendVerificationRequest(BaseModel):
+    email: str
+
+
+class VerifyEmailRequest(BaseModel):
+    token_hash: Optional[str] = None
+    type: Optional[str] = "signup"
+    code: Optional[str] = None
+    access_token: Optional[str] = None
+    refresh_token: Optional[str] = None
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str
+
+
 class ProfileUpdate(BaseModel):
     full_name: Optional[str] = None
     phone: Optional[str] = None

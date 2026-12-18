@@ -43,12 +43,23 @@ from .models import (
     OutreachUpdateRequest,
     PrepareApplicationsRequest,
     ProfileUpdate,
+    RefreshTokenRequest,
+    ResendVerificationRequest,
     ResearchCompaniesRequest,
     ResumeUpdateRequest,
     ScoringWeightsRequest,
     SettingsUpdateRequest,
+    VerifyEmailRequest,
 )
-from .services.auth_service import get_current_user, login_user, register_user
+from .services.auth_service import (
+    AuthFlowError,
+    get_current_user,
+    login_user,
+    refresh_user_session,
+    register_user,
+    resend_verification_email,
+    verify_email_callback,
+)
 from .services.llm_service import llm_service
 from .services.resume_parser import (
     extract_docx_text_and_layout,
@@ -165,21 +176,40 @@ app.add_middleware(
 )
 
 
-@app.exception_handler(Exception)
-async def global_cors_exception_handler(request: Request, exc: Exception):
-    """Ensure unhandled exceptions still return JSON with proper CORS headers instead of masking errors as CORS failures."""
+def _cors_headers_for_request(request: Request) -> Dict[str, str]:
     origin = (request.headers.get("origin") or "").strip().rstrip("/")
-    headers: Dict[str, str] = {}
     if settings.is_allowed_origin(origin):
-        headers = {
+        return {
             "Access-Control-Allow-Origin": origin,
             "Access-Control-Allow-Credentials": "true",
             "Vary": "Origin",
         }
+    return {}
+
+
+@app.exception_handler(AuthFlowError)
+async def auth_flow_exception_handler(request: Request, exc: AuthFlowError):
+    headers = _cors_headers_for_request(request)
+    if exc.retry_after_seconds > 0:
+        headers["Retry-After"] = str(exc.retry_after_seconds)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "detail": exc.detail,
+            "code": exc.code,
+            "retry_after_seconds": exc.retry_after_seconds,
+        },
+        headers=headers,
+    )
+
+
+@app.exception_handler(Exception)
+async def global_cors_exception_handler(request: Request, exc: Exception):
+    """Ensure unhandled exceptions still return JSON with proper CORS headers instead of masking errors as CORS failures."""
     return JSONResponse(
         status_code=500,
         content={"detail": f"Backend request failed ({type(exc).__name__}). Please retry."},
-        headers=headers,
+        headers=_cors_headers_for_request(request),
     )
 
 
@@ -250,9 +280,30 @@ async def auth_register(body: AuthRequest) -> Dict[str, Any]:
     return await register_user(body.email, body.password, body.full_name or "")
 
 
+@app.post("/api/auth/resend")
+async def auth_resend(body: ResendVerificationRequest) -> Dict[str, Any]:
+    return await resend_verification_email(body.email)
+
+
+@app.post("/api/auth/verify")
+async def auth_verify(body: VerifyEmailRequest) -> Dict[str, Any]:
+    return await verify_email_callback(
+        token_hash=body.token_hash,
+        verify_type=body.type or "signup",
+        code=body.code,
+        access_token=body.access_token,
+        refresh_token=body.refresh_token,
+    )
+
+
 @app.post("/api/auth/login")
 async def auth_login(body: AuthRequest) -> Dict[str, Any]:
     return await login_user(body.email, body.password)
+
+
+@app.post("/api/auth/refresh")
+async def auth_refresh(body: RefreshTokenRequest) -> Dict[str, Any]:
+    return await refresh_user_session(body.refresh_token)
 
 
 @app.get("/api/auth/me")
