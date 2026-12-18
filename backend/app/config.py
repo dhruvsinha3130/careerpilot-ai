@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from typing import List
 from dotenv import load_dotenv
@@ -111,6 +112,19 @@ class Settings:
         if self.cors_origins:
             return self.cors_origins[0]
         return "" if self.is_production else "http://localhost:3000"
+
+    def is_allowed_origin(self, origin: str) -> bool:
+        clean = (origin or "").strip().rstrip("/")
+        if not clean:
+            return False
+        if clean in self.cors_origins:
+            return True
+        if self.CORS_ORIGIN_REGEX:
+            try:
+                return bool(re.fullmatch(self.CORS_ORIGIN_REGEX, clean))
+            except re.error:
+                return False
+        return False
 
 
 settings = Settings()

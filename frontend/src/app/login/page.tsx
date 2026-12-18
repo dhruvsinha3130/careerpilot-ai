@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Loader2, ShieldCheck } from "lucide-react";
 import { apiFetch, setAuthSession } from "@/lib/api";
+import { initializeBackendConnection } from "@/lib/backendConnection";
 import CareerPilotEmblem from "@/components/CareerPilotEmblem";
 
 export default function LoginPage() {
@@ -16,6 +17,11 @@ export default function LoginPage() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
+  // Silently wake up backend container on mount without altering login UI chrome
+  useEffect(() => {
+    initializeBackendConnection().catch(() => {});
+  }, []);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
@@ -25,6 +31,7 @@ export default function LoginPage() {
       const endpoint = mode === "login" ? "/api/auth/login" : "/api/auth/register";
       const res = await apiFetch(endpoint, {
         method: "POST",
+        timeoutMs: 45000,
         body: JSON.stringify({
           email,
           password,
@@ -32,12 +39,14 @@ export default function LoginPage() {
         }),
       });
       if (res.requires_email_confirmation) {
-        setNotice("Account created. Please confirm your email via Supabase before signing in.");
+        setNotice("Account created. Please confirm your email before signing in.");
         setMode("login");
         return;
       }
       if (res.access_token && res.user) {
         setAuthSession(res.access_token, res.user);
+        // Automatically verify backend connection and initialize services right after login
+        initializeBackendConnection({ force: true }).catch(() => {});
         router.push("/");
       }
     } catch (err: any) {

@@ -12,6 +12,7 @@ import {
   MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
+  RefreshCw,
   Search,
   Settings,
   Trash2,
@@ -19,6 +20,13 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch, clearAuthSession, getStoredUser, getToken } from "@/lib/api";
+import {
+  BackendConnectionSnapshot,
+  getConnectionSnapshot,
+  initializeBackendConnection,
+  resetConnectionSnapshot,
+  subscribeConnectionState,
+} from "@/lib/backendConnection";
 import CareerPilotEmblem from "@/components/CareerPilotEmblem";
 
 export const ACTIVE_CONV_KEY = "cp_active_conversation_id";
@@ -46,16 +54,24 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [sidebarError, setSidebarError] = useState("");
+  const [conn, setConn] = useState<BackendConnectionSnapshot>(() => getConnectionSnapshot());
 
   const loadConversations = useCallback(async (q = "") => {
     try {
-      const res = await apiFetch(`/api/conversations${q ? `?q=${encodeURIComponent(q)}` : ""}`);
+      const res = await apiFetch(`/api/conversations${q ? `?q=${encodeURIComponent(q)}` : ""}`, {
+        timeoutMs: 25000,
+      });
       const list = res.conversations || [];
       setConversations(list);
       return list;
     } catch {
       return [];
     }
+  }, []);
+
+  useEffect(() => {
+    const unsub = subscribeConnectionState(setConn);
+    return unsub;
   }, []);
 
   useEffect(() => {
@@ -72,7 +88,13 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     setReady(true);
     const savedId = typeof window !== "undefined" ? localStorage.getItem(ACTIVE_CONV_KEY) || "" : "";
     setActiveConvId(savedId);
-    loadConversations();
+
+    // Automatically verify backend & services upon entering workspace after login/restore
+    initializeBackendConnection().then((snap) => {
+      if (snap.state === "connected") {
+        loadConversations();
+      }
+    });
   }, [pathname, router, loadConversations]);
 
   useEffect(() => {
@@ -185,6 +207,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
   const handleLogout = () => {
     clearAuthSession();
+    resetConnectionSnapshot();
     router.push("/login");
   };
 
@@ -199,9 +222,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* SIMPLE CHATGPT-INSPIRED FIXED SIDEBAR */}
       <aside
-        className={`fixed lg:static inset-y-0 left-0 z-50 h-screen bg-[#0D0D0D] border-r border-[#292929] flex flex-col transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] shrink-0 ${
-          mobileOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
-        } ${sidebarCollapsed ? "lg:w-[68px]" : "w-68"}`}
+        className={`fixed lg:static inset-y-0 left-0 z-50 h-screen bg-[#0D0D0D] border-r border-[#292929] flex flex-col transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] shrink-0 ${mobileOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
+          } ${sidebarCollapsed ? "lg:w-[68px]" : "w-68"}`}
       >
         {/* Top Brand + New Chat */}
         <div className="p-3 border-b border-[#292929] space-y-2.5 shrink-0">
@@ -282,11 +304,10 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               return (
                 <div
                   key={c.id}
-                  className={`group flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-xs transition-all duration-150 ${
-                    isActive
-                      ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30 border-l-2 border-l-[#E8D27D] shadow-[inset_0_1px_0_rgba(240,223,160,0.08)]"
-                      : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919] hover:translate-x-0.5"
-                  }`}
+                  className={`group flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-xs transition-all duration-150 ${isActive
+                    ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30 border-l-2 border-l-[#E8D27D] shadow-[inset_0_1px_0_rgba(240,223,160,0.08)]"
+                    : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919] hover:translate-x-0.5"
+                    }`}
                 >
                   {sidebarCollapsed ? (
                     <button
@@ -360,16 +381,57 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           )}
         </div>
 
-        {/* Bottom: Agent Center + Settings + Profile + Logout */}
+        {/* Bottom: Connection State + Agent Center + Settings + Profile + Logout */}
         <div className="p-2.5 border-t border-[#292929] space-y-1 shrink-0">
+          {!sidebarCollapsed && (
+            <div className="px-2.5 py-1.5 mb-1 rounded-lg bg-[#141414] border border-[#292929] flex items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    conn.state === "connected"
+                      ? "bg-[#86B99A]"
+                      : conn.state === "failed"
+                      ? "bg-[#E28A8A]"
+                      : "bg-[#E8D27D] animate-pulse"
+                  }`}
+                />
+                <span className="truncate text-[#A1A1AA]">
+                  {conn.state === "connected"
+                    ? conn.aiVerified
+                      ? `Connected · ${conn.aiProviderLabel}`
+                      : "Connected · Backend Ready"
+                    : conn.state === "reconnecting"
+                    ? "Reconnecting..."
+                    : conn.state === "failed"
+                    ? "Connection Failed"
+                    : "Connecting..."}
+                </span>
+              </div>
+              {conn.state === "failed" && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    initializeBackendConnection({ reconnecting: true, force: true }).then((s) => {
+                      if (s.state === "connected") loadConversations(searchQuery);
+                    })
+                  }
+                  className="inline-flex items-center gap-1 text-[10px] text-[#E8D27D] hover:underline shrink-0 cursor-pointer"
+                  title={conn.error || "Reconnect backend"}
+                >
+                  <RefreshCw className="w-2.5 h-2.5" />
+                  <span>Reconnect</span>
+                </button>
+              )}
+            </div>
+          )}
+
           <Link
             href="/agents"
             onClick={() => setMobileOpen(false)}
-            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all duration-150 ${
-              pathname === "/agents"
-                ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30"
-                : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
-            }`}
+            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all duration-150 ${pathname === "/agents"
+              ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30"
+              : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
+              }`}
           >
             <Cpu className="w-4 h-4 shrink-0 text-[#E8D27D]/85" />
             {!sidebarCollapsed && <span>Agent Center</span>}
@@ -378,11 +440,10 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           <Link
             href="/settings"
             onClick={() => setMobileOpen(false)}
-            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all duration-150 ${
-              pathname === "/settings"
-                ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30"
-                : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
-            }`}
+            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all duration-150 ${pathname === "/settings"
+              ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30"
+              : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
+              }`}
           >
             <Settings className="w-4 h-4 shrink-0" />
             {!sidebarCollapsed && <span>Settings</span>}
@@ -391,11 +452,10 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           <Link
             href="/profile-analysis"
             onClick={() => setMobileOpen(false)}
-            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all duration-150 ${
-              pathname === "/profile-analysis"
-                ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30"
-                : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
-            }`}
+            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all duration-150 ${pathname === "/profile-analysis"
+              ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30"
+              : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
+              }`}
           >
             <User className="w-4 h-4 shrink-0" />
             {!sidebarCollapsed && <span>Profile</span>}

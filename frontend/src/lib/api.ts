@@ -1,6 +1,6 @@
 const ENV_API_URL = (process.env.NEXT_PUBLIC_API_URL || "").trim().replace(/\/$/, "");
 
-function isLocalHostname(): boolean {
+export function isLocalHostname(): boolean {
   if (typeof window === "undefined") return false;
   const h = window.location.hostname;
   return h === "localhost" || h === "127.0.0.1" || h === "[::1]";
@@ -22,7 +22,7 @@ export function getActiveApiBase(): string {
   return DEFAULT_API_BASE;
 }
 
-function requireActiveApiBase(): string {
+export function requireActiveApiBase(): string {
   const base = getActiveApiBase();
   if (!base) {
     throw new Error(
@@ -61,25 +61,46 @@ async function resolveWorkingLocalBase(): Promise<string | null> {
   return null;
 }
 
-export async function checkBackendHealth(): Promise<{ ok: boolean; base: string; detail?: any }> {
+export async function checkBackendHealth(
+  timeoutMs = 28000,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; base: string; statusCode?: number; error?: string; detail?: any }> {
   const base = (await resolveWorkingLocalBase()) || getActiveApiBase();
   if (!base) {
     return {
       ok: false,
       base: "",
+      error: "NEXT_PUBLIC_API_URL is not configured in production.",
       detail: { detail: "NEXT_PUBLIC_API_URL is not configured in production." },
     };
   }
+  const ctrl = new AbortController();
+  const onParentAbort = () => ctrl.abort();
+  signal?.addEventListener("abort", onParentAbort, { once: true });
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 5000);
-    const r = await fetch(`${base}/api/health`, { signal: ctrl.signal });
-    clearTimeout(t);
+    const r = await fetch(`${base}/api/health`, {
+      signal: ctrl.signal,
+      cache: "no-store",
+    });
     const detail = await r.json().catch(() => null);
-    if (!r.ok && !detail) return { ok: false, base };
-    return { ok: true, base, detail };
-  } catch {
-    return { ok: false, base };
+    if (!r.ok && !detail) {
+      return { ok: false, base, statusCode: r.status, error: `HTTP ${r.status}` };
+    }
+    const connected = Boolean(detail?.status === "ok" || (r.ok && detail?.database_connected !== false));
+    return { ok: connected, base, statusCode: r.status, detail };
+  } catch (err: any) {
+    const isTimeout = err?.name === "AbortError" && !signal?.aborted;
+    return {
+      ok: false,
+      base,
+      error: isTimeout
+        ? "Backend wake-up timed out (Render cold start may still be starting)."
+        : "Cannot reach backend server.",
+    };
+  } finally {
+    clearTimeout(t);
+    signal?.removeEventListener("abort", onParentAbort);
   }
 }
 
@@ -91,11 +112,17 @@ export function getToken(): string | null {
 export function setAuthSession(token: string, user: { id: string; email: string; full_name?: string }) {
   localStorage.setItem("cp_token", token);
   localStorage.setItem("cp_user", JSON.stringify(user));
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("cp:auth-changed"));
+  }
 }
 
 export function clearAuthSession() {
   localStorage.removeItem("cp_token");
   localStorage.removeItem("cp_user");
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("cp:auth-changed"));
+  }
 }
 
 export function getStoredUser(): { id: string; email: string; full_name?: string } | null {
@@ -115,15 +142,39 @@ export function notifyWorkflowRefresh() {
   }
 }
 
+export interface ApiFetchOptions extends RequestInit {
+  timeoutMs?: number;
+  retries?: number;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const id = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(id);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function apiFetch<T = any>(
   path: string,
-  options: RequestInit = {}
+  options: ApiFetchOptions = {}
 ): Promise<T> {
+  const { timeoutMs = 85000, retries, ...fetchInit } = options;
   const token = getToken();
   const headers: Record<string, string> = {
-    ...(options.headers as Record<string, string> || {}),
+    ...((fetchInit.headers as Record<string, string>) || {}),
   };
-  if (!(options.body instanceof FormData) && !headers["Content-Type"]) {
+  if (!(fetchInit.body instanceof FormData) && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";
   }
   if (token) {
@@ -131,24 +182,71 @@ export async function apiFetch<T = any>(
   }
 
   let base = requireActiveApiBase();
-  let res: Response;
-  try {
-    res = await fetch(`${base}${path}`, { ...options, headers });
-  } catch (err: any) {
-    if (err?.name === "AbortError" || options.signal?.aborted) {
-      throw err;
-    }
-    const fallback = await resolveWorkingLocalBase();
-    if (fallback && fallback !== base) {
-      base = fallback;
-      res = await fetch(`${base}${path}`, { ...options, headers });
-    } else {
+  const method = (fetchInit.method || "GET").toUpperCase();
+  const isSafeRetryable = method === "GET" || method === "HEAD" || path.startsWith("/api/auth/") || path === "/api/health";
+  const maxRetries = typeof retries === "number" ? retries : isSafeRetryable ? 2 : 0;
+
+  let res: Response | null = null;
+  let lastError: any = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => ctrl.abort();
+    fetchInit.signal?.addEventListener("abort", onParentAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, timeoutMs);
+
+    try {
+      res = await fetch(`${base}${path}`, {
+        ...fetchInit,
+        headers,
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      fetchInit.signal?.removeEventListener("abort", onParentAbort);
+
+      // Retry transient edge gateway / Render spin-up 502/503/504 responses on safe calls
+      if (isSafeRetryable && (res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxRetries) {
+        await sleep(1500 * Math.pow(2, attempt), fetchInit.signal ?? undefined);
+        continue;
+      }
+      break;
+    } catch (err: any) {
+      clearTimeout(timer);
+      fetchInit.signal?.removeEventListener("abort", onParentAbort);
+      if (fetchInit.signal?.aborted) {
+        throw err;
+      }
+      lastError = err;
+      if (isLocalHostname()) {
+        const fallback = await resolveWorkingLocalBase();
+        if (fallback && fallback !== base) {
+          base = fallback;
+          continue;
+        }
+      }
+      if (!timedOut && attempt < maxRetries) {
+        await sleep(1500 * Math.pow(2, attempt), fetchInit.signal ?? undefined);
+        continue;
+      }
+      if (timedOut) {
+        throw new Error(
+          `Request timed out after ${Math.round(timeoutMs / 1000)}s while waiting for ${base}. The server may still be waking up or overloaded — please retry.`
+        );
+      }
       throw new Error(
         isLocalHostname()
           ? `Cannot connect to CareerPilot backend at ${base}. Please start the FastAPI server (port 8000 or 8001).`
-          : `Cannot connect to CareerPilot backend at ${base}. Verify your Render backend service and CORS (FRONTEND_URL).`
+          : `Cannot connect to CareerPilot backend at ${base}. The Render service may be waking up from sleep — wait a moment and click Retry or Reconnect.`
       );
     }
+  }
+
+  if (!res) {
+    throw lastError || new Error(`Cannot reach backend at ${base}.`);
   }
 
   if (res.status === 401) {
@@ -181,9 +279,16 @@ export function uploadResumeWithProgress(
   conversationId?: string
 ): Promise<any> {
   return new Promise((resolve, reject) => {
+    let base = "";
+    try {
+      base = requireActiveApiBase();
+    } catch (err: any) {
+      reject(err);
+      return;
+    }
     const token = getToken();
     const xhr = new XMLHttpRequest();
-    const base = requireActiveApiBase();
+    xhr.timeout = 85000;
     const convParam = conversationId ? `&conversation_id=${encodeURIComponent(conversationId)}` : "";
     xhr.open(
       "POST",
@@ -226,6 +331,7 @@ export function uploadResumeWithProgress(
       }
     };
 
+    xhr.ontimeout = () => reject(new Error("Upload timed out waiting for the backend."));
     xhr.onerror = () => reject(new Error("Network error during upload. Check backend connection."));
     xhr.onabort = () => reject(new Error("Upload cancelled."));
 
@@ -238,9 +344,17 @@ export function uploadResumeWithProgress(
 export async function downloadProtectedFile(path: string, filename: string) {
   const token = getToken();
   const base = requireActiveApiBase();
-  const res = await fetch(`${base}${path}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 45000);
+  let res: Response;
+  try {
+    res = await fetch(`${base}${path}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: ctrl.signal,
+    });
+  } finally {
+    clearTimeout(t);
+  }
   if (!res.ok) {
     throw new Error(`Download failed (${res.status})`);
   }

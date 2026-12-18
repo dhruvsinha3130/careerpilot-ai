@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus, urlparse, parse_qs, urlencode, urlunparse
@@ -659,33 +660,41 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fres
                         "employment_type": "Full-time",
                     })
 
-            # Enrich up to 15 LinkedIn jobs concurrently-fast / clean with full accessible JD HTML
-            for j in jobs[:15]:
+            # Enrich up to 12 LinkedIn jobs concurrently with bounded semaphore so Render never exceeds edge timeout
+            sem = asyncio.Semaphore(6)
+
+            async def _enrich_li(j: Dict[str, Any]) -> None:
                 try:
                     m = re.search(r"-(\d+)/?$", j["application_url"])
-                    if m:
-                        detail_url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{m.group(1)}"
-                        dr = await client.get(detail_url)
-                        if dr.status_code == 200:
-                            dsoup = BeautifulSoup(dr.text, "lxml")
-                            desc_el = dsoup.select_one(".show-more-less-html__markup") or dsoup.select_one(".description__text")
-                            if desc_el:
-                                j["description"] = clean_html_preserving_sections(str(desc_el))[:4500]
-                            apply_a = dsoup.select_one("a.apply-button") or dsoup.select_one("a[href*='apply']")
-                            if apply_a and apply_a.get("href") and "linkedin.com" not in apply_a["href"].lower():
-                                ext_u = apply_a["href"].strip()
-                                if ext_u.startswith("http"):
-                                    j["application_url"] = ext_u
-                            elif dsoup.select_one("button.apply-button") or "easy apply" in dr.text.lower():
-                                j["linkedin_easy_apply"] = True
-                            rec_link = dsoup.select_one("a[href*='linkedin.com/in/']")
-                            if rec_link and rec_link.get("href"):
-                                j["discovered_recruiter"] = {
-                                    "name": rec_link.get_text(" ", strip=True) or "Hiring Contact",
-                                    "linkedin_url": rec_link["href"].split("?")[0],
-                                }
+                    if not m:
+                        return
+                    detail_url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{m.group(1)}"
+                    async with sem:
+                        dr = await client.get(detail_url, timeout=7.0)
+                    if dr.status_code != 200:
+                        return
+                    dsoup = BeautifulSoup(dr.text, "lxml")
+                    desc_el = dsoup.select_one(".show-more-less-html__markup") or dsoup.select_one(".description__text")
+                    if desc_el:
+                        j["description"] = clean_html_preserving_sections(str(desc_el))[:4500]
+                    apply_a = dsoup.select_one("a.apply-button") or dsoup.select_one("a[href*='apply']")
+                    if apply_a and apply_a.get("href") and "linkedin.com" not in apply_a["href"].lower():
+                        ext_u = apply_a["href"].strip()
+                        if ext_u.startswith("http"):
+                            j["application_url"] = ext_u
+                    elif dsoup.select_one("button.apply-button") or "easy apply" in dr.text.lower():
+                        j["linkedin_easy_apply"] = True
+                    rec_link = dsoup.select_one("a[href*='linkedin.com/in/']")
+                    if rec_link and rec_link.get("href"):
+                        j["discovered_recruiter"] = {
+                            "name": rec_link.get_text(" ", strip=True) or "Hiring Contact",
+                            "linkedin_url": rec_link["href"].split("?")[0],
+                        }
                 except Exception:
                     pass
+
+            if jobs:
+                await asyncio.gather(*[_enrich_li(j) for j in jobs[:12]], return_exceptions=True)
 
         return jobs, {
             "source": "LinkedIn Jobs",
@@ -912,10 +921,13 @@ async def _fetch_internshala_public(query: str, location: str, limit: int = 12) 
                 if len(jobs) >= limit:
                     break
 
-            # Fetch real full job descriptions from Internshala detail pages for top 8 cards
-            for j in jobs[:8]:
+            # Fetch real full job descriptions from Internshala detail pages concurrently for top 8 cards
+            sem_in = asyncio.Semaphore(4)
+
+            async def _enrich_in(j: Dict[str, Any]) -> None:
                 try:
-                    dr = await client.get(j["application_url"])
+                    async with sem_in:
+                        dr = await client.get(j["application_url"], timeout=7.0)
                     if dr.status_code == 200:
                         dsoup = BeautifulSoup(dr.text, "lxml")
                         det = dsoup.select_one(".internship_details") or dsoup.select_one(".text-container")
@@ -923,6 +935,9 @@ async def _fetch_internshala_public(query: str, location: str, limit: int = 12) 
                             j["description"] = clean_html_preserving_sections(str(det))[:4500]
                 except Exception:
                     pass
+
+            if jobs:
+                await asyncio.gather(*[_enrich_in(j) for j in jobs[:8]], return_exceptions=True)
 
             if not jobs and blocked:
                 return [], {
@@ -1413,6 +1428,7 @@ async def run_job_hunter(
         _check_respectful_platform("Cutshort", f"https://cutshort.io/jobs/{naukri_slug}-jobs"),
     ]
 
+    search_deadline = time.monotonic() + 36.0
     # Step 1: Exact role + India/Priority City + fresher level on Primary Indian sources (LinkedIn, Internshala, Indian Company Pages)
     (raw_jobs, source_statuses), check_statuses = await asyncio.gather(
         _gather_primary_india_boards(query, search_city if wants_india else eff_location, target_limit + 15, include_internships=wants_fresher, fresher_filter=wants_fresher),
@@ -1435,40 +1451,71 @@ async def run_job_hunter(
         return cnt
 
     expansion_note = ""
-    # Step 2: Expand to all-India or related technical India roles ONLY if Stage-A eligible count < target_limit
+    # Step 2: Expand to all-India or related technical India roles ONLY if Stage-A eligible count < target_limit and within deadline
     india_viable = _count_eligible_stage_a(raw_jobs)
-    if wants_india and search_city != "India" and india_viable < target_limit:
-        all_in_items, all_in_sts = await _gather_primary_india_boards(query, "India", target_limit, include_internships=wants_fresher, fresher_filter=wants_fresher)
-        for item in all_in_items:
-            item["is_similar_role"] = False
-        raw_jobs.extend(all_in_items)
-        india_viable = _count_eligible_stage_a(raw_jobs)
+    if wants_india and search_city != "India" and india_viable < target_limit and time.monotonic() < search_deadline:
+        try:
+            all_in_items, _ = await asyncio.wait_for(
+                _gather_primary_india_boards(query, "India", target_limit, include_internships=wants_fresher, fresher_filter=wants_fresher),
+                timeout=max(5.0, min(14.0, search_deadline - time.monotonic())),
+            )
+            for item in all_in_items:
+                item["is_similar_role"] = False
+            raw_jobs.extend(all_in_items)
+            india_viable = _count_eligible_stage_a(raw_jobs)
+        except asyncio.TimeoutError:
+            pass
 
-    if india_viable < target_limit:
+    if india_viable < target_limit and time.monotonic() < search_deadline:
         expanded_roles = _expand_related_roles(eff_role)
         extra_jobs: List[Dict[str, Any]] = []
-        for alt_role in expanded_roles:
-            if india_viable + _count_eligible_stage_a(extra_jobs) >= target_limit + 5:
-                break
-            alt_items, _ = await _gather_primary_india_boards(alt_role, search_city if wants_india else eff_location, target_limit, include_internships=wants_fresher, fresher_filter=wants_fresher)
-            for item in alt_items:
-                item["is_similar_role"] = True
-                item["expansion_role"] = alt_role
-            extra_jobs.extend(alt_items)
+        try:
+            exp_results = await asyncio.wait_for(
+                asyncio.gather(
+                    *[
+                        _gather_primary_india_boards(
+                            alt_role,
+                            search_city if wants_india else eff_location,
+                            target_limit,
+                            include_internships=wants_fresher,
+                            fresher_filter=wants_fresher,
+                        )
+                        for alt_role in expanded_roles
+                    ],
+                    return_exceptions=True,
+                ),
+                timeout=max(5.0, min(15.0, search_deadline - time.monotonic())),
+            )
+            for alt_role, res_pair in zip(expanded_roles, exp_results):
+                if isinstance(res_pair, Exception):
+                    continue
+                alt_items, _ = res_pair
+                for item in alt_items:
+                    item["is_similar_role"] = True
+                    item["expansion_role"] = alt_role
+                extra_jobs.extend(alt_items)
+        except asyncio.TimeoutError:
+            pass
         if extra_jobs:
             raw_jobs.extend(extra_jobs)
             expansion_note = f"Expanded to related technical India roles ({', '.join(expanded_roles)}) cleanly separated."
 
     # Step 4: Remote jobs EXPLICITLY open to India (only if explicitly remote-requested or India primary count < target_limit)
     india_viable = _count_eligible_stage_a(raw_jobs)
-    if (wants_remote_explicit or india_viable < target_limit):
-        fb_items, fb_statuses = await _gather_remote_india_fallback(query, eff_location, target_limit)
-        source_statuses.extend(fb_statuses)
-        for item in fb_items:
-            item["is_similar_role"] = False
-        raw_jobs.extend(fb_items)
-        if fb_items:
-            expansion_note = (expansion_note + " Filtered secondary remote boards strictly to India-open / Worldwide postings.").strip()
+    if (wants_remote_explicit or india_viable < target_limit) and time.monotonic() < search_deadline:
+        try:
+            fb_items, fb_statuses = await asyncio.wait_for(
+                _gather_remote_india_fallback(query, eff_location, target_limit),
+                timeout=max(5.0, min(12.0, search_deadline - time.monotonic())),
+            )
+            source_statuses.extend(fb_statuses)
+            for item in fb_items:
+                item["is_similar_role"] = False
+            raw_jobs.extend(fb_items)
+            if fb_items:
+                expansion_note = (expansion_note + " Filtered secondary remote boards strictly to India-open / Worldwide postings.").strip()
+        except asyncio.TimeoutError:
+            pass
 
     # Build strict conversation-level deduplication sets so prior results NEVER repeat in this chat
     all_user_jobs = db.select_all("jobs", user_id=user_id)

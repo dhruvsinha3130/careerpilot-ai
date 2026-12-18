@@ -47,6 +47,12 @@ import {
   notifyWorkflowRefresh,
   uploadResumeWithProgress,
 } from "@/lib/api";
+import {
+  BackendConnectionSnapshot,
+  getConnectionSnapshot,
+  initializeBackendConnection,
+  subscribeConnectionState,
+} from "@/lib/backendConnection";
 import { ACTIVE_CONV_KEY, dispatchActiveConversation } from "@/components/AppShell";
 import { PrimaryButton, SecondaryButton, SimpleMarkdown, StatusPill } from "@/components/ui";
 import CareerPilotEmblem from "@/components/CareerPilotEmblem";
@@ -123,6 +129,9 @@ export default function IndependentProjectChatWorkspace() {
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const loadedConvIdRef = useRef<string>("");
   const abortCtrlRef = useRef<AbortController | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const sendingRef = useRef<boolean>(false);
+  const [connSnap, setConnSnap] = useState<BackendConnectionSnapshot>(() => getConnectionSnapshot());
 
   const [convId, setConvId] = useState<string>("");
   const [conversation, setConversation] = useState<any>(null);
@@ -216,6 +225,12 @@ export default function IndependentProjectChatWorkspace() {
   const [mockAnswer, setMockAnswer] = useState("");
 
   const resetEmptyState = useCallback(() => {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    sendingRef.current = false;
+    setSending(false);
+    setPreparing(false);
+    setBusyKey("");
     loadedConvIdRef.current = "";
     setConversation(null);
     setMessages([]);
@@ -343,11 +358,13 @@ export default function IndependentProjectChatWorkspace() {
     }
   }, [applySnapshot, resetEmptyState]);
 
-  const ensureConversation = async (initialTitle = "New Job Search"): Promise<string> => {
+  const ensureConversation = async (initialTitle = "New Job Search", signal?: AbortSignal): Promise<string> => {
     if (convId) return convId;
     const res = await apiFetch("/api/conversations", {
       method: "POST",
       body: JSON.stringify({ title: initialTitle }),
+      signal,
+      timeoutMs: 30000,
     });
     const newId = res.conversation.id;
     loadedConvIdRef.current = newId;
@@ -357,9 +374,25 @@ export default function IndependentProjectChatWorkspace() {
   };
 
   useEffect(() => {
+    let prevConnState = getConnectionSnapshot().state;
+    const unsub = subscribeConnectionState((snap) => {
+      setConnSnap(snap);
+      if (prevConnState !== "connected" && snap.state === "connected") {
+        setError((cur) => (cur.toLowerCase().includes("cannot connect") || cur.toLowerCase().includes("timed out") ? "" : cur));
+      }
+      prevConnState = snap.state;
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
     loadConversation();
     const onSelected = (e: any) => {
       const nextId = e?.detail?.convId || "";
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+      sendingRef.current = false;
+      setSending(false);
       if (!nextId) {
         requestSeqRef.current++;
         abortCtrlRef.current?.abort();
@@ -374,6 +407,7 @@ export default function IndependentProjectChatWorkspace() {
     window.addEventListener("cp:conversation-selected", onSelected);
     return () => {
       abortCtrlRef.current?.abort();
+      chatAbortRef.current?.abort();
       window.removeEventListener("cp:conversation-selected", onSelected);
     };
   }, [loadConversation, resetEmptyState]);
@@ -658,9 +692,22 @@ export default function IndependentProjectChatWorkspace() {
     }
   };
 
+  const cancelActiveCommand = () => {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    sendingRef.current = false;
+    setSending(false);
+    setNotice("Cancelled active request.");
+  };
+
   const sendCommand = async (override?: string, explicitCid?: string) => {
     const text = (override ?? command).trim();
-    if (!text || sending) return;
+    if (!text || sendingRef.current) return;
+    sendingRef.current = true;
+    chatAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    chatAbortRef.current = ctrl;
+
     setError("");
     setLastFailedCmd("");
     if (!override) setCommand("");
@@ -675,14 +722,17 @@ export default function IndependentProjectChatWorkspace() {
     else setActiveAgentLabel("CareerPilot Master Orchestrator");
 
     setSending(true);
-    const activeCid = explicitCid || (await ensureConversation(text.slice(0, 42)));
-    setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: "user", content: text }]);
+    const optimisticId = `u-${Date.now()}`;
+    setMessages((prev) => [...prev, { id: optimisticId, role: "user", content: text }]);
 
     try {
+      const activeCid = explicitCid || (await ensureConversation(text.slice(0, 42), ctrl.signal));
       const activeCust = customizedResumes.find((c) => c.id === activeCustId);
       const selectedJobForCtx = activeCust?.job_id || ivJobId || jobs.find((j) => j.selected)?.id || "";
       const res = await apiFetch("/api/chat", {
         method: "POST",
+        signal: ctrl.signal,
+        timeoutMs: 90000,
         body: JSON.stringify({
           command: text,
           conversation_id: activeCid,
@@ -693,6 +743,7 @@ export default function IndependentProjectChatWorkspace() {
           },
         }),
       });
+      if (ctrl.signal.aborted) return;
       await loadConversation(activeCid, true);
       notifyWorkflowRefresh();
       if (res?.action_data?.error) {
@@ -707,9 +758,20 @@ export default function IndependentProjectChatWorkspace() {
       else if (res?.action_data?.intent === "prepare_outreach") setTab("outreach");
       else if (res?.action_data?.intent === "interview_prep") setTab("interview");
     } catch (err: any) {
+      if (err?.name === "AbortError" || ctrl.signal.aborted) {
+        return;
+      }
+      const errMsg = err?.message || "Request failed.";
       setLastFailedCmd(text);
-      setError(err.message || "Request failed.");
+      setError(errMsg);
+      if (errMsg.toLowerCase().includes("cannot connect") || errMsg.toLowerCase().includes("timed out")) {
+        initializeBackendConnection({ reconnecting: true, force: true }).catch(() => {});
+      }
     } finally {
+      if (chatAbortRef.current === ctrl) {
+        chatAbortRef.current = null;
+      }
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -717,11 +779,16 @@ export default function IndependentProjectChatWorkspace() {
   const toggleSelectJob = async (jobId: string, nextVal: boolean) => {
     if (!convId) return;
     setJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, selected: nextVal } : j)));
-    await apiFetch("/api/jobs/bulk-select", {
-      method: "POST",
-      body: JSON.stringify({ job_ids: [jobId], selected: nextVal, conversation_id: convId }),
-    });
-    await loadConversation(convId, true);
+    try {
+      await apiFetch("/api/jobs/bulk-select", {
+        method: "POST",
+        body: JSON.stringify({ job_ids: [jobId], selected: nextVal, conversation_id: convId }),
+      });
+      await loadConversation(convId, true);
+    } catch (err: any) {
+      setJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, selected: !nextVal } : j)));
+      setError(err?.message || "Could not update job selection.");
+    }
   };
 
   const selectAllSuitable = async () => {
@@ -1643,10 +1710,19 @@ export default function IndependentProjectChatWorkspace() {
                       <CareerPilotEmblem size="xs" active interactive={false} />
                       <span>{activeAgentLabel}</span>
                     </div>
-                    <div className="flex items-center gap-1 pr-1" aria-hidden="true">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#E8D27D] cp-typing-dot" />
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#E8D27D] cp-typing-dot" style={{ animationDelay: "180ms" }} />
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#E8D27D] cp-typing-dot" style={{ animationDelay: "360ms" }} />
+                    <div className="flex items-center gap-2.5">
+                      <div className="flex items-center gap-1 pr-1" aria-hidden="true">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#E8D27D] cp-typing-dot" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#E8D27D] cp-typing-dot" style={{ animationDelay: "180ms" }} />
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#E8D27D] cp-typing-dot" style={{ animationDelay: "360ms" }} />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={cancelActiveCommand}
+                        className="px-2 py-0.5 rounded bg-[#191919] border border-[#292929] hover:border-[#E28A8A]/40 text-[11px] text-[#A1A1AA] hover:text-[#E28A8A] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
                     </div>
                   </div>
                   <div className="space-y-2">

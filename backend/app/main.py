@@ -6,9 +6,9 @@ import uuid
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 import httpx
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from .config import settings
 from .database import db, utc_now
@@ -161,7 +161,26 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    max_age=600,
 )
+
+
+@app.exception_handler(Exception)
+async def global_cors_exception_handler(request: Request, exc: Exception):
+    """Ensure unhandled exceptions still return JSON with proper CORS headers instead of masking errors as CORS failures."""
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    headers: Dict[str, str] = {}
+    if settings.is_allowed_origin(origin):
+        headers = {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+            "Vary": "Origin",
+        }
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Backend request failed ({type(exc).__name__}). Please retry."},
+        headers=headers,
+    )
 
 
 def _mask_secret(val: str) -> str:
