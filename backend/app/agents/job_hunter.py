@@ -656,7 +656,17 @@ def classify_application_route_url(url: str, source: str = "", extra: Optional[D
     return {"route_type": "External application page", "verified": True, "is_generic_homepage": False}
 
 
-_LINKEDIN_SEM = asyncio.Semaphore(2)
+_LINKEDIN_SEMS: Dict[int, asyncio.Semaphore] = {}
+
+
+def _get_linkedin_sem() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    sem = _LINKEDIN_SEMS.get(key)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        _LINKEDIN_SEMS[key] = sem
+    return sem
 
 
 async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fresher_filter: bool = True) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -685,7 +695,7 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fres
     jobs: List[Dict[str, Any]] = []
     try:
         async with httpx.AsyncClient(timeout=12.0, headers=HEADERS, follow_redirects=True) as client:
-            async with _LINKEDIN_SEM:
+            async with _get_linkedin_sem():
                 resp = await client.get(api_url)
                 if resp.status_code == 429:
                     await asyncio.sleep(1.1)

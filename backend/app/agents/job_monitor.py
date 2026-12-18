@@ -249,6 +249,7 @@ def ensure_default_monitor_for_conversation(
     user_id: str,
     conversation_id: Optional[str] = None,
     prefs: Optional[Dict[str, Any]] = None,
+    auto_enable: bool = False,
 ) -> Dict[str, Any]:
     existing = list_monitor_profiles(user_id)
     conv_id = conversation_id or ""
@@ -271,10 +272,10 @@ def ensure_default_monitor_for_conversation(
             "employment_type": p.get("employment_type") or "full-time",
             "interval_minutes": 180,
             "hr_interval_minutes": 300,
-            "enabled": True,
-            "auto_prepare": True,
+            "enabled": auto_enable,
+            "auto_prepare": False,
             "include_gmail_alerts": True,
-            "include_hr_radar": True,
+            "include_hr_radar": False,
             "high_match_threshold": 70,
             "initial_source_status": {"last_run_at": utc_now()},
         },
@@ -606,42 +607,54 @@ async def run_monitor_cycle(user_id: str, monitor_id: str) -> Dict[str, Any]:
     }
 
 
-async def run_due_monitors_once() -> int:
-    rows = db.select_all("saved_searches")
-    due_pairs: List[tuple] = []
-    now = datetime.now(timezone.utc)
+_SCHEDULER_RUNNING = False
 
-    for r in rows:
-        if r.get("query") != MONITOR_QUERY_TAG:
-            continue
-        f = r.get("filters") or {}
-        if not f.get("enabled", True):
-            continue
-        interval = max(5, int(f.get("interval_minutes") or 60))
-        last_run = _parse_iso((r.get("source_status") or {}).get("last_run_at", ""))
-        if not last_run or (now - last_run) >= timedelta(minutes=interval):
-            due_pairs.append((r["user_id"], r["id"]))
 
-    ran = 0
-    for uid, mid in due_pairs:
-        try:
-            await run_monitor_cycle(uid, mid)
-            ran += 1
-        except Exception as exc:
-            logger.warning("Background monitor %s for user %s failed: %s", mid, uid, exc)
-    return ran
+async def run_due_monitors_once(max_per_tick: int = 5) -> int:
+    global _SCHEDULER_RUNNING
+    if _SCHEDULER_RUNNING:
+        return 0
+    _SCHEDULER_RUNNING = True
+    try:
+        rows = await asyncio.to_thread(db.select_all, "saved_searches")
+        due_pairs: List[tuple] = []
+        now = datetime.now(timezone.utc)
+
+        for r in rows:
+            if r.get("query") != MONITOR_QUERY_TAG:
+                continue
+            f = r.get("filters") or {}
+            if not f.get("enabled", True):
+                continue
+            interval = max(5, int(f.get("interval_minutes") or 60))
+            last_run = _parse_iso((r.get("source_status") or {}).get("last_run_at", ""))
+            if not last_run or (now - last_run) >= timedelta(minutes=interval):
+                due_pairs.append((r["user_id"], r["id"]))
+
+        ran = 0
+        for uid, mid in due_pairs[:max(1, int(max_per_tick or 1))]:
+            try:
+                await asyncio.wait_for(run_monitor_cycle(uid, mid), timeout=45.0)
+                ran += 1
+            except Exception as exc:
+                logger.warning("Background monitor %s for user %s failed: %s", mid, uid, exc)
+            await asyncio.sleep(0)
+        return ran
+    finally:
+        _SCHEDULER_RUNNING = False
 
 
 async def monitor_scheduler_loop(stop_event: asyncio.Event) -> None:
     logger.info("CareerPilot Background Job Monitor scheduler started.")
+    # Give worker cold-start and initial health probes a clean window before background monitor ticks begin
     while not stop_event.is_set():
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=60.0)
+            await asyncio.wait_for(stop_event.wait(), timeout=180.0)
             break
         except asyncio.TimeoutError:
             pass
         try:
-            await run_due_monitors_once()
+            await run_due_monitors_once(max_per_tick=1)
         except Exception as exc:
             logger.warning("Monitor scheduler tick error: %s", exc)
     logger.info("CareerPilot Background Job Monitor scheduler stopped.")
