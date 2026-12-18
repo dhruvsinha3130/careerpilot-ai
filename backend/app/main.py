@@ -1,5 +1,4 @@
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import os
 import secrets
@@ -938,34 +937,59 @@ def _safe_resume_view(r: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     }
 
 
-def _build_conversation_snapshot(uid: str, conv: Dict[str, Any], msg_limit: int = 50, msg_offset: int = 0) -> Dict[str, Any]:
+async def _build_conversation_snapshot(
+    uid: str,
+    conv: Dict[str, Any],
+    msg_limit: int = 50,
+    msg_offset: int = 0,
+    is_fresh: bool = False,
+) -> Dict[str, Any]:
     cid = conv["id"]
     wf = {**db.default_workflow_state(), **(conv.get("workflow_state") or {})}
 
-    # Fetch independent user tables once (concurrently in Supabase mode) so restoration takes <1s instead of 15+ sequential HTTP hops
+    # Fetch independent user tables concurrently via one event-loop AsyncClient so restoration stays sub-second without thread-pool contention
     if db.active_mode == "supabase":
-        with ThreadPoolExecutor(max_workers=10) as pool:
-            f_msgs = pool.submit(db.select_all, "chat_messages", uid, None, "created_at", False)
-            f_res = pool.submit(db.select_all, "resumes", uid, None, "created_at", True)
-            f_jobs = pool.submit(db.select_all, "jobs", uid, None, "match_score", True)
-            f_comps = pool.submit(db.select_all, "companies", uid, None, "researched_at", True)
-            f_contacts = pool.submit(db.select_all, "referral_contacts", uid, None, "created_at", True)
-            f_outreach = pool.submit(db.select_all, "outreach_messages", uid, None, "created_at", True)
-            f_ivs = pool.submit(db.select_all, "interview_sessions", uid, None, "created_at", True)
-            f_searches = pool.submit(db.select_all, "saved_searches", uid, None, "created_at", True)
-            f_prof = pool.submit(db.select_one, "profiles", id=uid)
-            f_us = pool.submit(db.get_user_settings_raw, uid)
-
-            all_msgs = f_msgs.result()
-            resumes_all = f_res.result()
-            all_jobs = f_jobs.result()
-            all_comps = f_comps.result()
-            all_contacts = f_contacts.result()
-            all_outreach = f_outreach.result()
-            all_ivs = f_ivs.result()
-            searches = f_searches.result()
-            profile_row = f_prof.result() or {}
-            user_settings_raw = f_us.result() or {}
+        async with httpx.AsyncClient(timeout=15.0) as aclient:
+            if is_fresh:
+                resumes_all, searches, profile_row, user_settings_raw = await asyncio.gather(
+                    db.aselect_all(aclient, "resumes", uid, None, "created_at", True),
+                    db.aselect_all(aclient, "saved_searches", uid, None, "created_at", True),
+                    db.aselect_one(aclient, "profiles", id=uid),
+                    db.aget_user_settings_raw(aclient, uid),
+                )
+                all_msgs, all_jobs, all_comps, all_contacts, all_outreach, all_ivs = [], [], [], [], [], []
+            else:
+                (
+                    all_msgs,
+                    resumes_all,
+                    all_jobs,
+                    all_comps,
+                    all_contacts,
+                    all_outreach,
+                    all_ivs,
+                    searches,
+                    profile_row,
+                    user_settings_raw,
+                ) = await asyncio.gather(
+                    db.aselect_all(aclient, "chat_messages", uid, None, "created_at", False),
+                    db.aselect_all(aclient, "resumes", uid, None, "created_at", True),
+                    db.aselect_all(aclient, "jobs", uid, None, "match_score", True),
+                    db.aselect_all(aclient, "companies", uid, None, "researched_at", True),
+                    db.aselect_all(aclient, "referral_contacts", uid, None, "created_at", True),
+                    db.aselect_all(aclient, "outreach_messages", uid, None, "created_at", True),
+                    db.aselect_all(aclient, "interview_sessions", uid, None, "created_at", True),
+                    db.aselect_all(aclient, "saved_searches", uid, None, "created_at", True),
+                    db.aselect_one(aclient, "profiles", id=uid),
+                    db.aget_user_settings_raw(aclient, uid),
+                )
+        profile_row = profile_row or {}
+        user_settings_raw = user_settings_raw or {}
+    elif is_fresh:
+        all_msgs, all_jobs, all_comps, all_contacts, all_outreach, all_ivs = [], [], [], [], [], []
+        resumes_all = db.select_all("resumes", user_id=uid, order_by="created_at")
+        searches = db.select_all("saved_searches", user_id=uid, order_by="created_at")
+        profile_row = db.select_one("profiles", id=uid) or {}
+        user_settings_raw = db.get_user_settings_raw(uid)
     else:
         all_msgs = db.select_all("chat_messages", user_id=uid, order_by="created_at", desc=False)
         resumes_all = db.select_all("resumes", user_id=uid, order_by="created_at")
@@ -1142,7 +1166,7 @@ async def create_conversation_endpoint(
         title=body.title or "New Job Search",
         resume_id=body.resume_id or "",
     )
-    return {"conversation": conv, "snapshot": _build_conversation_snapshot(user["id"], conv)}
+    return {"conversation": conv, "snapshot": await _build_conversation_snapshot(user["id"], conv, is_fresh=True)}
 
 
 @app.get("/api/conversations/{conv_id}")
@@ -1155,7 +1179,7 @@ async def get_conversation_endpoint(
     conv = db.get_conversation(user["id"], conv_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found.")
-    return _build_conversation_snapshot(user["id"], conv, msg_limit=msg_limit, msg_offset=msg_offset)
+    return await _build_conversation_snapshot(user["id"], conv, msg_limit=msg_limit, msg_offset=msg_offset)
 
 
 @app.put("/api/conversations/{conv_id}")

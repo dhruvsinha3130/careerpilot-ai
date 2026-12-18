@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import threading
 import uuid
 import hashlib
 import secrets
@@ -112,7 +113,16 @@ class DatabaseService:
     def __init__(self) -> None:
         if not settings.supabase_configured and not settings.is_production:
             self._init_sqlite()
-        self._http = httpx.Client(timeout=15.0)
+        self._thread_local = threading.local()
+
+    @property
+    def _http(self) -> httpx.Client:
+        """Return a per-thread httpx.Client so thread-pooled workers never share connection pools."""
+        client = getattr(self._thread_local, "http", None)
+        if client is None or client.is_closed:
+            client = httpx.Client(timeout=15.0)
+            self._thread_local.http = client
+        return client
 
     def _ensure_mode(self) -> str:
         if settings.supabase_configured:
@@ -429,6 +439,32 @@ class DatabaseService:
         return payload
 
     # ---------- CRUD Operations ----------
+    def _sb_select_params(
+        self,
+        table: str,
+        user_id: Optional[str] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        order_by: Optional[str] = None,
+        desc: bool = True,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> Dict[str, str]:
+        params: Dict[str, str] = {"select": "*"}
+        if user_id is not None:
+            col = "id" if table == "profiles" else "user_id"
+            params[col] = f"eq.{user_id}"
+        if filters:
+            for k, v in filters.items():
+                val = str(v).lower() if isinstance(v, bool) else str(v)
+                params[k] = f"eq.{val}"
+        if order_by:
+            params["order"] = f"{order_by}.{'desc' if desc else 'asc'}"
+        if limit is not None and limit > 0:
+            params["limit"] = str(limit)
+            if offset > 0:
+                params["offset"] = str(offset)
+        return params
+
     def select_all(
         self,
         table: str,
@@ -441,20 +477,15 @@ class DatabaseService:
     ) -> List[Dict[str, Any]]:
         mode = self._ensure_mode()
         if mode == "supabase":
-            params: Dict[str, str] = {"select": "*"}
-            if user_id is not None:
-                col = "id" if table == "profiles" else "user_id"
-                params[col] = f"eq.{user_id}"
-            if filters:
-                for k, v in filters.items():
-                    val = str(v).lower() if isinstance(v, bool) else str(v)
-                    params[k] = f"eq.{val}"
-            if order_by:
-                params["order"] = f"{order_by}.{'desc' if desc else 'asc'}"
-            if limit is not None and limit > 0:
-                params["limit"] = str(limit)
-                if offset > 0:
-                    params["offset"] = str(offset)
+            params = self._sb_select_params(
+                table,
+                user_id=user_id,
+                filters=filters,
+                order_by=order_by,
+                desc=desc,
+                limit=limit,
+                offset=offset,
+            )
             r = self._http.get(
                 f"{settings.SUPABASE_URL}/rest/v1/{table}",
                 headers=self._sb_headers(),
@@ -593,25 +624,94 @@ class DatabaseService:
             conn.commit()
             return cur.rowcount > 0
 
+    async def aselect_all(
+        self,
+        aclient: httpx.AsyncClient,
+        table: str,
+        user_id: Optional[str] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        order_by: Optional[str] = None,
+        desc: bool = True,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Async counterpart to select_all using a caller-owned httpx.AsyncClient."""
+        mode = self._ensure_mode()
+        if mode != "supabase":
+            return self.select_all(
+                table,
+                user_id=user_id,
+                filters=filters,
+                order_by=order_by,
+                desc=desc,
+                limit=limit,
+                offset=offset,
+            )
+        params = self._sb_select_params(
+            table,
+            user_id=user_id,
+            filters=filters,
+            order_by=order_by,
+            desc=desc,
+            limit=limit,
+            offset=offset,
+        )
+        r = await aclient.get(
+            f"{settings.SUPABASE_URL}/rest/v1/{table}",
+            headers=self._sb_headers(),
+            params=params,
+        )
+        r.raise_for_status()
+        return [self._deserialize_row(item) for item in r.json()]  # type: ignore
+
+    async def aselect_one(
+        self,
+        aclient: httpx.AsyncClient,
+        table: str,
+        **filters: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """Async counterpart to select_one using a caller-owned httpx.AsyncClient."""
+        mode = self._ensure_mode()
+        if mode != "supabase":
+            return self.select_one(table, **filters)
+        params: Dict[str, str] = {"select": "*", "limit": "1"}
+        for k, v in filters.items():
+            val = str(v).lower() if isinstance(v, bool) else str(v)
+            params[k] = f"eq.{val}"
+        r = await aclient.get(
+            f"{settings.SUPABASE_URL}/rest/v1/{table}",
+            headers=self._sb_headers(),
+            params=params,
+        )
+        r.raise_for_status()
+        rows = r.json()
+        return self._deserialize_row(rows[0]) if rows else None
+
+    def _default_user_settings_row(self, user_id: str) -> Dict[str, Any]:
+        return {
+            "user_id": user_id,
+            "gemini_api_key": "",
+            "gemini_model": "",
+            "groq_api_key": "",
+            "groq_model": "llama-3.3-70b-versatile",
+            "supabase_url": "",
+            "supabase_anon_key": "",
+            "supabase_service_role_key": "",
+            "google_client_id": "",
+            "google_client_secret": "",
+            "gmail_tokens": {},
+            "gmail_email": "",
+        }
+
     # ---------- Domain Helpers ----------
     def get_user_settings_raw(self, user_id: str) -> Dict[str, Any]:
         row = self.select_one("user_settings", user_id=user_id)
-        if not row:
-            return {
-                "user_id": user_id,
-                "gemini_api_key": "",
-                "gemini_model": "",
-                "groq_api_key": "",
-                "groq_model": "llama-3.3-70b-versatile",
-                "supabase_url": "",
-                "supabase_anon_key": "",
-                "supabase_service_role_key": "",
-                "google_client_id": "",
-                "google_client_secret": "",
-                "gmail_tokens": {},
-                "gmail_email": "",
-            }
-        return row
+        return row if row else self._default_user_settings_row(user_id)
+
+    async def aget_user_settings_raw(self, aclient: httpx.AsyncClient, user_id: str) -> Dict[str, Any]:
+        """Async counterpart to get_user_settings_raw using a caller-owned httpx.AsyncClient."""
+        row = await self.aselect_one(aclient, "user_settings", user_id=user_id)
+        return row if row else self._default_user_settings_row(user_id)
 
     # ---------- File Storage (Supabase Storage 'resumes' bucket OR local disk) ----------
     def save_file_bytes(self, user_id: str, rel_path: str, content: bytes) -> str:
