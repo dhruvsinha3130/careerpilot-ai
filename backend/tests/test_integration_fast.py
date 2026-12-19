@@ -153,13 +153,17 @@ def test_complete_preferences_discovery_matching_application_and_isolation(isola
         {"source": "Ashby Career Pages", "status": "Successfully searched", "count": 1},
     ]
 
+    r_conv_create = client.post("/api/conversations", headers=h_a, json={"title": "Test Job Search"})
+    assert r_conv_create.status_code == 200
+    created_cid = r_conv_create.json()["conversation"]["id"]
+
     with patch("app.agents.job_hunter._gather_primary_india_boards", new=AsyncMock(return_value=(mock_primary_jobs, mock_statuses))), \
          patch("app.agents.job_hunter._fetch_linkedin_guest", new=AsyncMock(return_value=([], {"source": "LinkedIn Jobs", "status": "no_results", "count": 0}))), \
          patch("app.agents.job_hunter._gather_remote_india_fallback", new=AsyncMock(return_value=([], []))), \
          patch("app.agents.job_hunter._check_respectful_platform", new=AsyncMock(return_value={"source": "Naukri.com", "status": "protected", "message": "Login required", "search_url": "https://www.naukri.com", "count": 0})), \
          patch("app.agents.orchestrator.discover_hr_posts", new=AsyncMock(return_value={"relevant_count": 0, "posts": []})), \
          patch("app.services.llm_service.llm_service.generate_json", new=AsyncMock(side_effect=LLMNotConfiguredError("mocked"))):
-        r_chat = client.post("/api/chat", headers=h_a, json={"command": "Find 20 jobs"})
+        r_chat = client.post("/api/chat", headers=h_a, json={"command": "Find 20 jobs", "conversation_id": created_cid})
 
     assert r_chat.status_code == 200, r_chat.text
     ad = r_chat.json()["action_data"]
@@ -169,6 +173,19 @@ def test_complete_preferences_discovery_matching_application_and_isolation(isola
     assert len(ad["jobs"]) == 2
     assert all(j["match_breakdown"]["score_calculated"] is True for j in ad["jobs"])
     cid = ad["conversation_id"]
+
+    # Verify durable search_run was saved and is retrievable via API
+    assert ad.get("search_run") is not None
+    run_id = ad["search_run"]["run_id"]
+    r_run = client.get(f"/api/search-runs/{run_id}", headers=h_a)
+    assert r_run.status_code == 200, r_run.text
+    assert r_run.json()["search_run"]["status"] == "completed"
+    assert r_run.json()["search_run"]["results_count"] == 2
+    assert client.get(f"/api/search-runs/{run_id}", headers=h_b).status_code == 404
+
+    r_conv_run = client.get(f"/api/conversations/{cid}/search-run", headers=h_a)
+    assert r_conv_run.status_code == 200
+    assert r_conv_run.json()["search_run"]["run_id"] == run_id
 
     # Check activities recorded genuinely
     r_act = client.get("/api/activities", headers=h_a)
@@ -206,6 +223,54 @@ def test_complete_preferences_discovery_matching_application_and_isolation(isola
     # User B must see zero jobs & zero conversations
     assert client.get("/api/jobs", headers=h_b).json()["jobs"] == []
     assert client.get("/api/conversations", headers=h_b).json()["conversations"] == []
+
+
+def test_txt_upload_cache_reuse_and_replace_clears_stale_skills(isolated_sqlite_client):
+    client = isolated_sqlite_client
+    em = f"txt_user_{uuid.uuid4().hex[:6]}@example.com"
+    reg = client.post("/api/auth/register", json={"email": em, "password": "Password123!", "full_name": "TXT Candidate"})
+    assert reg.status_code == 200
+    h = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    txt1 = (
+        "Kavya Nair\n"
+        "Pune, India | kavya@example.com\n"
+        "SKILLS: Python, Django, PostgreSQL\n"
+        "PROJECTS: Invoice Tracker built with Python and Django.\n"
+        "EDUCATION: MCA, Pune University (2025)\n"
+    ).encode("utf-8")
+
+    # 1. Upload .txt resume
+    r1 = client.post("/api/resumes/upload", headers=h, files={"file": ("Kavya_v1.txt", txt1, "text/plain")})
+    assert r1.status_code == 200, r1.text
+    res1 = r1.json()["resume"]
+    assert res1["file_type"] == "txt"
+    assert res1["extraction_status"] in ("succeeded", "partial")
+    assert res1["storage_verified"] is True
+    assert any("python" in s.lower() for s in (res1["structured_data"].get("skills") or []))
+
+    # 2. Re-upload identical bytes -> cache reuse keeps same extracted content_hash
+    r2 = client.post("/api/resumes/upload", headers=h, files={"file": ("Kavya_v1_copy.txt", txt1, "text/plain")})
+    assert r2.status_code == 200, r2.text
+    res2 = r2.json()["resume"]
+    assert res2["structured_data"]["_file_meta"]["content_hash"] == res1["structured_data"]["_file_meta"]["content_hash"]
+
+    # 3. Replace with a completely different skill stack -> old Django skill must NOT linger in profile
+    txt2 = (
+        "Kavya Nair\n"
+        "Hyderabad, India | kavya@example.com\n"
+        "SKILLS: React, TypeScript, Next.js\n"
+        "EDUCATION: MCA, Pune University (2025)\n"
+    ).encode("utf-8")
+    r3 = client.post(
+        "/api/resumes/upload?replace=true",
+        headers=h,
+        files={"file": ("Kavya_v2.txt", txt2, "text/plain")},
+    )
+    assert r3.status_code == 200, r3.text
+    prof_skills = [s.lower() for s in (r3.json()["profile"].get("skills") or [])]
+    assert "react" in prof_skills or "typescript" in prof_skills
+    assert "django" not in prof_skills
 
 
 def test_zero_results_search_honest_reporting(isolated_sqlite_client):

@@ -1,7 +1,9 @@
 import asyncio
+import hashlib
 import json
 import re
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from ..database import db, utc_now
 from ..services.llm_service import llm_service, LLMNotConfiguredError, LLMQuotaError
@@ -13,6 +15,132 @@ from .outreach_agent import generate_outreach_drafts, recommend_job_outreach_str
 from .interview_coach import generate_interview_prep_kit
 from .hr_radar import analyze_hr_post, discover_hr_posts, list_hr_radar_posts
 from .application_prep import generate_application_package
+
+
+SEARCH_RUN_PREFIX = "__SEARCH_RUN__:"
+
+SEARCH_RUN_STAGE_DEFS = [
+    ("resume", "Reading uploaded resume"),
+    ("skills", "Extracting skills & projects"),
+    ("preferences", "Loading saved preferences"),
+    ("discover", "Discovering relevant opportunities"),
+    ("descriptions", "Checking job descriptions"),
+    ("match", "Matching jobs against profile"),
+    ("rank", "Ranking opportunities"),
+    ("save", "Saving results"),
+]
+
+
+def _make_search_run_idempotency_key(user_id: str, conversation_id: str, command: str) -> str:
+    norm = re.sub(r"\s+", " ", (command or "").strip().lower())
+    return hashlib.sha256(f"{user_id}|{conversation_id}|{norm}".encode("utf-8")).hexdigest()[:24]
+
+
+def _persist_search_run_record(user_id: str, run: Dict[str, Any]) -> Dict[str, Any]:
+    run_id = run["run_id"]
+    now = utc_now()
+    run["updated_at"] = now
+    db.upsert(
+        "saved_searches",
+        {
+            "id": run_id,
+            "user_id": user_id,
+            "query": f"{SEARCH_RUN_PREFIX}{run_id}",
+            "filters": run,
+            "source_status": run.get("source_statuses") or [],
+            "results_count": int(run.get("results_count") or 0),
+            "created_at": run.get("started_at") or now,
+        },
+    )
+    return run
+
+
+def create_search_run(user_id: str, conversation_id: str, command: str) -> Dict[str, Any]:
+    now = utc_now()
+    run_id = str(uuid.uuid4())
+    run: Dict[str, Any] = {
+        "type": "search_run",
+        "run_id": run_id,
+        "conversation_id": conversation_id or "",
+        "idempotency_key": _make_search_run_idempotency_key(user_id, conversation_id or "", command),
+        "status": "running",
+        "command": (command or "")[:240],
+        "resume_id": "",
+        "resume_version": 1,
+        "resume_filename": "",
+        "skills_used": [],
+        "roles_used": [],
+        "location": "",
+        "results_count": 0,
+        "strong_matches": 0,
+        "good_matches": 0,
+        "other_matches": 0,
+        "hr_signals": 0,
+        "duplicates_flagged": 0,
+        "excluded_count": 0,
+        "error": "",
+        "started_at": now,
+        "updated_at": now,
+        "completed_at": "",
+        "stages": [
+            {"key": k, "label": lbl, "status": "pending", "detail": "", "updated_at": ""}
+            for k, lbl in SEARCH_RUN_STAGE_DEFS
+        ],
+    }
+    return _persist_search_run_record(user_id, run)
+
+
+def set_search_run_stage(user_id: str, run: Dict[str, Any], key: str, status: str, detail: str = "") -> Dict[str, Any]:
+    now = utc_now()
+    for st in run.get("stages") or []:
+        if st.get("key") == key:
+            st["status"] = status
+            if detail:
+                st["detail"] = detail
+            st["updated_at"] = now
+            break
+    return _persist_search_run_record(user_id, run)
+
+
+def get_search_run(user_id: str, run_id: str) -> Optional[Dict[str, Any]]:
+    row = db.select_one("saved_searches", id=run_id, user_id=user_id)
+    if not row or not str(row.get("query") or "").startswith(SEARCH_RUN_PREFIX):
+        return None
+    f = row.get("filters")
+    return f if isinstance(f, dict) and f.get("type") == "search_run" else None
+
+
+def get_latest_search_run(user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
+    rows = db.select_all("saved_searches", user_id=user_id, order_by="created_at")
+    for row in rows:
+        if not str(row.get("query") or "").startswith(SEARCH_RUN_PREFIX):
+            continue
+        f = row.get("filters") or {}
+        if isinstance(f, dict) and f.get("type") == "search_run":
+            if not conversation_id or f.get("conversation_id") == conversation_id:
+                return f
+    return None
+
+
+def find_inflight_search_run(user_id: str, idempotency_key: str, max_age_seconds: int = 90) -> Optional[Dict[str, Any]]:
+    rows = db.select_all("saved_searches", user_id=user_id, order_by="created_at")
+    now_dt = datetime.now(timezone.utc)
+    for row in rows:
+        if not str(row.get("query") or "").startswith(SEARCH_RUN_PREFIX):
+            continue
+        f = row.get("filters") or {}
+        if not isinstance(f, dict) or f.get("type") != "search_run":
+            continue
+        if f.get("idempotency_key") != idempotency_key or f.get("status") != "running":
+            continue
+        started = str(f.get("updated_at") or f.get("started_at") or "")
+        try:
+            st_dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+            if (now_dt - st_dt).total_seconds() <= max_age_seconds:
+                return f
+        except Exception:
+            continue
+    return None
 
 
 def _log_activity(user_id: str, agent_name: str, command: str, status: str = "running", progress: int = 10, summary: str = "") -> str:
@@ -510,23 +638,65 @@ async def handle_careerpilot_command(
 
     try:
         if intent == "find_jobs":
+            idem_key = _make_search_run_idempotency_key(user_id, conv_id or "", command)
+            existing_run = find_inflight_search_run(user_id, idem_key, max_age_seconds=90)
+            if existing_run:
+                _finish_activity(master_aid, user_id, "completed", "Duplicate search prevented — active run already in progress.")
+                return {
+                    "reply": "A matching job search is already running in this conversation. Tracking live progress below.",
+                    "action_data": {
+                        "intent": "find_jobs",
+                        "conversation_id": conv_id,
+                        "duplicate_prevented": True,
+                        "search_run": existing_run,
+                    },
+                    "conversation_id": conv_id,
+                }
+
+            run = create_search_run(user_id, conv_id or "", command)
+            run = set_search_run_stage(user_id, run, "resume", "completed", "Checked active conversation resume.")
+            run = set_search_run_stage(user_id, run, "skills", "completed", "Loaded extracted skills & project stack.")
+            run = set_search_run_stage(user_id, run, "preferences", "completed", "Merged saved & conversation preferences.")
+            run = set_search_run_stage(user_id, run, "discover", "running", "Querying available job sources...")
+
             _finish_activity(master_aid, user_id, "completed", "Initialized CareerPilot AI Team & saved preferences.")
             aid1 = _log_activity(user_id, "Job Hunter", command, "running", 25, "Job Hunter discovering opportunities across available sources...")
             excl_comps = [j.get("company", "") for j in all_jobs] if params.get("exclude_shown_companies") else []
-            search_res = await run_job_hunter(
-                user_id=user_id,
-                role=params.get("role") or "",
-                roles=params.get("roles") or None,
-                location=params.get("location") or "",
-                experience_level=params.get("experience_level") or "",
-                work_mode=params.get("work_mode") or "",
-                work_modes=params.get("work_modes") or None,
-                industries=params.get("industries") or None,
-                limit=int(params.get("count") or 20),
-                conversation_id=conv_id or None,
-                exclude_companies=excl_comps,
-                posted_within_days=params.get("posted_within_days"),
-            )
+            try:
+                search_res = await run_job_hunter(
+                    user_id=user_id,
+                    role=params.get("role") or "",
+                    roles=params.get("roles") or None,
+                    location=params.get("location") or "",
+                    experience_level=params.get("experience_level") or "",
+                    work_mode=params.get("work_mode") or "",
+                    work_modes=params.get("work_modes") or None,
+                    industries=params.get("industries") or None,
+                    limit=int(params.get("count") or 20),
+                    conversation_id=conv_id or None,
+                    exclude_companies=excl_comps,
+                    posted_within_days=params.get("posted_within_days"),
+                )
+            except Exception as hunter_exc:
+                run["status"] = "failed"
+                run["error"] = str(hunter_exc)
+                run["completed_at"] = utc_now()
+                set_search_run_stage(user_id, run, "discover", "failed", str(hunter_exc)[:160])
+                raise
+
+            run["resume_id"] = search_res.get("resume_id") or ""
+            run["resume_version"] = int(search_res.get("resume_version") or 1)
+            run["resume_filename"] = search_res.get("resume_filename") or ""
+            run["skills_used"] = search_res.get("skills_used") or []
+            run["roles_used"] = search_res.get("roles_used") or []
+            run["location"] = search_res.get("location") or ""
+            run["source_statuses"] = search_res.get("source_statuses") or []
+            run["duplicates_flagged"] = int(search_res.get("duplicates_flagged") or 0)
+            run["excluded_count"] = int(search_res.get("excluded_count") or 0)
+            run = set_search_run_stage(user_id, run, "discover", "completed", f"Discovered {search_res['total_found']} unique real job(s).")
+            run = set_search_run_stage(user_id, run, "descriptions", "completed", f"Checked descriptions ({search_res.get('excluded_count', 0)} filtered).")
+            run = set_search_run_stage(user_id, run, "match", "running", "Matching jobs against uploaded resume...")
+
             _finish_activity(
                 aid1,
                 user_id,
@@ -542,13 +712,19 @@ async def handle_careerpilot_command(
                 try:
                     scored = await score_jobs_for_user(user_id, new_ids, conversation_id=conv_id or None)
                     _finish_activity(aid2, user_id, "completed", f"Scored and ranked {len(scored)} unique jobs.")
+                    run = set_search_run_stage(user_id, run, "match", "completed", f"Scored {len(scored)} jobs against resume.")
                 except ValueError as resume_err:
                     # Keep genuinely discovered jobs visible even if no resume is uploaded yet; mark unscored honestly
                     resume_notice = str(resume_err)
                     scored = search_res["jobs"]
                     _finish_activity(aid2, user_id, "completed", f"Returned {len(scored)} jobs (unscored — upload resume to compute match scores).")
+                    run = set_search_run_stage(user_id, run, "match", "completed", "Pending resume upload — returned unscored jobs.")
             else:
                 _finish_activity(aid2, user_id, "completed", "0 matching jobs returned by Job Hunter.")
+                run = set_search_run_stage(user_id, run, "match", "completed", "0 qualifying listings to score.")
+
+            run = set_search_run_stage(user_id, run, "rank", "completed", f"Ranked {len(scored)} opportunities.")
+            run = set_search_run_stage(user_id, run, "save", "running", "Saving results & HR signals...")
 
             # Automated connected HR Radar discovery bounded tightly within request budget
             aid_shortlist = _log_activity(user_id, "CareerPilot", "Preparing shortlist & HR signals", "running", 88, "Preparing shortlisted candidates & scanning HR Radar...")
@@ -578,59 +754,74 @@ async def handle_careerpilot_command(
 
             strong = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and j.get("match_score", 0) >= 80)
             good = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and 65 <= j.get("match_score", 0) < 80)
-            conn_lines = [
-                f"- **{s['source']}**: {s['status']} ({s.get('discovered', s.get('count', 0))} scanned, {s.get('unique_retained', 0)} retained)"
-                + (f" — [Open Search]({s['search_url']})" if s.get("search_url") and not str(s.get("status", "")).startswith("Successfully") else "")
-                for s in search_res["source_statuses"]
-            ]
+            other_m = max(0, len(scored) - strong - good)
+            run["results_count"] = len(scored)
+            run["strong_matches"] = strong
+            run["good_matches"] = good
+            run["other_matches"] = other_m
+            run["hr_signals"] = hr_found
+            run["status"] = "completed"
+            run["completed_at"] = utc_now()
+            run = set_search_run_stage(user_id, run, "save", "completed", f"Saved {len(scored)} job(s) and {hr_found} HR signal(s).")
+
             loc_str = f" in **{search_res['location']}**" if search_res["location"] else ""
-            exp_note = f"\n\n> {search_res['expansion_note']}" if search_res.get("expansion_note") else ""
-            excl_note = f" · {search_res.get('excluded_count', 0)} ineligible (e.g., 3–5+ yr mandatory or outside India) excluded" if search_res.get("excluded_count") else ""
             resume_note = f"\n\n> **Note:** {resume_notice} Match scores are hidden until a resume is uploaded." if resume_notice else ""
+            skills_preview = ", ".join((search_res.get("skills_used") or [])[:6]) or "None specified"
+            res_ver_label = (
+                f"{search_res.get('resume_filename')} (v{search_res.get('resume_version', 1)})"
+                if search_res.get("resume_filename")
+                else "No resume uploaded"
+            )
 
             if len(scored) == 0:
                 blocked_srcs = [s["source"] for s in search_res["source_statuses"] if not str(s.get("status", "")).startswith("Successfully")]
                 reply = (
                     f"No matching live jobs were found right now for **{search_res['query']}**{loc_str}.\n\n"
-                    f"- **What happened:** Checked {len(search_res['source_statuses'])} sources ({search_res.get('excluded_count', 0)} scanned listings did not meet current location/role/experience filters"
-                    + (f"; restricted or rate-limited portals: {', '.join(blocked_srcs[:5])}" if blocked_srcs else "")
+                    f"- **Checked:** {len(search_res['source_statuses'])} sources ({search_res.get('excluded_count', 0)} filtered"
+                    + (f"; restricted: {', '.join(blocked_srcs[:5])}" if blocked_srcs else "")
                     + ").\n"
-                    f"- **Next steps:** Click **Retry Search** in the Jobs tab, add broader cities like **Bengaluru** / **Remote India** / **Pan India**, or relax strict work-mode/experience filters.\n\n"
-                    f"**Source Status:**\n" + "\n".join(conn_lines)
+                    f"- **Next step:** Broaden locations (e.g. **India** / **Remote India**) or relax filters in Preferences and retry."
                 )
                 action_data["zero_results"] = True
                 action_data["retry_recommended"] = True
                 action_data["agent_steps"] = [
-                    {"agent": "Job Hunter", "status": "completed", "detail": f"0 eligible listings matched after checking sources ({search_res.get('excluded_count', 0)} filtered)."},
+                    {"agent": "Job Hunter", "status": "completed", "detail": f"0 eligible listings matched ({search_res.get('excluded_count', 0)} filtered)."},
                     {"agent": "Job Matcher", "status": "completed", "detail": "Skipped scoring (0 qualifying listings)."},
                     {"agent": "HR Radar", "status": "completed", "detail": f"Scanned {hr_found} hiring/networking signal(s)."},
                 ]
             else:
-                req_lim = search_res.get("requested_limit", 20)
-                fewer_note = f" (showing all {len(scored)} verified openings currently available across accessible sources)" if len(scored) < req_lim else ""
-                tier_line = (
-                    f"- **Tiers:** {strong} Strong Matches, {good} Good Matches"
-                    if not resume_notice
-                    else "- **Match Scores:** Pending resume upload (displaying un-scored preference matches)"
-                )
                 reply = (
-                    f"Job Hunter{'' if resume_notice else ', Job Matcher'} & HR Radar finished discovery for **{search_res['query']}**{loc_str}.\n\n"
-                    f"- **Eligible Jobs Found:** {search_res['total_found']} of {req_lim} requested{fewer_note} "
-                    f"({search_res.get('exact_matches_count', search_res['total_found'])} direct, "
-                    f"{search_res.get('relaxed_matches_count', 0)} similar, {search_res['duplicates_flagged']} duplicates skipped{excl_note})\n"
-                    f"- **HR Radar:** Discovered **{hr_found}** relevant hiring/networking signal(s) in the **HR Radar** tab.\n"
-                    f"{tier_line}"
-                    f"{exp_note}{resume_note}\n\n"
-                    f"**Source Status:**\n" + "\n".join(conn_lines) +
-                    "\n\nReview eligible jobs under **Jobs** and automated hiring posts under **HR Radar**."
+                    f"**Your job search is complete!**\n\n"
+                    f"- **Jobs discovered:** {len(scored)} ({strong} strong matches · {good} good · {other_m} other relevant)\n"
+                    f"- **Skills used:** {skills_preview}\n"
+                    f"- **Locations:** {search_res['location'] or 'India'}\n"
+                    f"- **Resume used:** {res_ver_label}"
+                    f"{resume_note}\n\n"
+                    f"Click **View All Jobs** to explore the ranked list, match explanations, and apply links."
                 )
                 action_data["zero_results"] = False
                 action_data["agent_steps"] = [
-                    {"agent": "Job Hunter", "status": "completed", "detail": f"Saved {search_res['total_found']} eligible listings ({search_res.get('excluded_count', 0)} senior/ineligible filtered)."},
-                    {"agent": "Job Matcher", "status": "completed", "detail": f"Ranked {len(scored)} jobs against your resume ({strong} Strong, {good} Good)." if not resume_notice else f"Returned {len(scored)} listings (resume required for match scores)."},
-                    {"agent": "HR Radar", "status": "completed", "detail": f"Automatically scanned & matched {hr_found} hiring/networking signal(s)."},
-                    {"agent": "Master Orchestrator", "status": "awaiting_approval", "detail": "Waiting for you to select jobs or approve HR outreach."},
+                    {"agent": "Job Hunter", "status": "completed", "detail": f"Saved {search_res['total_found']} eligible listings ({search_res.get('excluded_count', 0)} filtered)."},
+                    {"agent": "Job Matcher", "status": "completed", "detail": f"Ranked {len(scored)} jobs ({strong} Strong, {good} Good)." if not resume_notice else f"Returned {len(scored)} listings (resume required for scores)."},
+                    {"agent": "HR Radar", "status": "completed", "detail": f"Scanned {hr_found} hiring/networking signal(s)."},
                 ]
+
+            action_data["search_run"] = run
+            action_data["summary_card"] = {
+                "total": len(scored),
+                "strong_matches": strong,
+                "good_matches": good,
+                "other_matches": other_m,
+                "hr_signals": hr_found,
+                "skills_used": (search_res.get("skills_used") or [])[:8],
+                "roles_used": (search_res.get("roles_used") or [])[:5],
+                "location": search_res.get("location") or "",
+                "resume_filename": search_res.get("resume_filename") or "",
+                "resume_version": int(search_res.get("resume_version") or 1),
+                "duplicates_flagged": search_res.get("duplicates_flagged", 0),
+                "excluded_count": search_res.get("excluded_count", 0),
+                "sources_checked": len(search_res.get("source_statuses") or []),
+            }
 
             action_data["jobs_count"] = len(scored)
             action_data["hr_radar_count"] = hr_found

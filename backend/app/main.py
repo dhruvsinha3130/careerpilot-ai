@@ -62,8 +62,12 @@ from .services.auth_service import (
 )
 from .services.llm_service import llm_service
 from .services.resume_parser import (
+    compute_extraction_metadata,
+    compute_resume_content_hash,
     extract_docx_text_and_layout,
     extract_pdf_text_and_layout,
+    extract_txt_text_and_layout,
+    infer_roles_from_resume,
     parse_resume_with_ai,
 )
 from .services.gmail_service import (
@@ -650,8 +654,8 @@ async def upload_resume(
     uid = user["id"]
     fname = (file.filename or "resume.pdf").strip()
     ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
-    if ext not in ("pdf", "docx"):
-        raise HTTPException(status_code=400, detail="Only PDF and DOCX files are supported.")
+    if ext not in ("pdf", "docx", "txt"):
+        raise HTTPException(status_code=400, detail="Only PDF, DOCX, and TXT files are supported.")
 
     content = await file.read()
     file_size = len(content)
@@ -663,20 +667,35 @@ async def upload_resume(
     if ext == "docx" and not content.startswith(b"PK"):
         raise HTTPException(status_code=400, detail="Invalid DOCX file.")
 
+    content_hash = compute_resume_content_hash(content)
     aid = _log_activity(uid, "Resume Studio", f"Upload & parse resume: {fname}", "running", 30)
     try:
+        existing = db.select_all("resumes", user_id=uid, filters={"is_original": True})
+        cached_same = next(
+            (r for r in existing if ((r.get("structured_data") or {}).get("_file_meta") or {}).get("content_hash") == content_hash),
+            None,
+        )
         if ext == "docx":
             text, layout_meta = extract_docx_text_and_layout(content)
+        elif ext == "txt":
+            text, layout_meta = extract_txt_text_and_layout(content)
         else:
             text, layout_meta = extract_pdf_text_and_layout(content)
 
         if not text.strip():
-            raise HTTPException(status_code=400, detail="Could not extract readable text from this file. Please upload a text-based PDF or DOCX.")
+            raise HTTPException(status_code=400, detail="Could not extract readable text from this file. Please upload a text-based PDF, DOCX, or TXT file.")
 
-        structured = await parse_resume_with_ai(uid, text)
+        if cached_same and not replace:
+            structured = dict(cached_same.get("structured_data") or {})
+            reused_cache = True
+        else:
+            structured = await parse_resume_with_ai(uid, text)
+            reused_cache = False
         structured["_layout"] = layout_meta
+        inferred_roles = infer_roles_from_resume(structured)
+        structured["inferred_roles"] = inferred_roles
+        ext_meta = compute_extraction_metadata(text, structured)
 
-        existing = db.select_all("resumes", user_id=uid, filters={"is_original": True})
         other_conv_resume_ids = {
             (c.get("resume_id") or ((c.get("workflow_state") or {}).get("resume_id") or ""))
             for c in db.list_conversations(uid)
@@ -702,9 +721,12 @@ async def upload_resume(
         storage_provider = "supabase_storage" if storage_path.startswith("sb://") else "local_disk"
         structured["_file_meta"] = {
             "file_size": file_size,
+            "content_hash": content_hash,
+            "reused_parse_cache": reused_cache,
             "storage_verified": storage_verified,
             "storage_provider": storage_provider,
             "uploaded_at": utc_now(),
+            **ext_meta,
         }
 
         rec = db.upsert(
@@ -720,7 +742,7 @@ async def upload_resume(
                 "original_storage_path": storage_path,
                 "extracted_text": text[:30000],
                 "structured_data": structured,
-                "status": "uploaded",
+                "status": f"parsed_{ext_meta['extraction_status']}",
                 "created_at": utc_now(),
                 "updated_at": utc_now(),
             },
@@ -730,28 +752,33 @@ async def upload_resume(
         if not verified_rec:
             raise HTTPException(status_code=500, detail="Resume database record could not be verified. Please retry.")
 
-        # Sync extracted facts into user profile
+        # Sync extracted facts into user profile (do not retain stale skills/projects from replaced resumes)
         existing_prof = db.select_one("profiles", id=uid) or {}
         profile_payload = {
             "id": uid,
             "email": structured.get("email") or existing_prof.get("email") or user["email"],
             "full_name": structured.get("full_name") or existing_prof.get("full_name") or user.get("full_name", ""),
-            "phone": structured.get("phone") or existing_prof.get("phone", ""),
-            "location": structured.get("location") or existing_prof.get("location", ""),
+            "phone": structured.get("phone") if structured.get("phone") is not None else existing_prof.get("phone", ""),
+            "location": structured.get("location") if structured.get("location") is not None else existing_prof.get("location", ""),
             "linkedin_url": structured.get("linkedin_url") or existing_prof.get("linkedin_url", ""),
             "github_url": structured.get("github_url") or existing_prof.get("github_url", ""),
             "portfolio_url": structured.get("portfolio_url") or existing_prof.get("portfolio_url", ""),
-            "headline": structured.get("headline") or existing_prof.get("headline", ""),
-            "summary": structured.get("summary") or existing_prof.get("summary", ""),
-            "skills": structured.get("skills") or existing_prof.get("skills", []),
-            "experience": structured.get("experience") or existing_prof.get("experience", []),
-            "education": structured.get("education") or existing_prof.get("education", []),
-            "projects": structured.get("projects") or existing_prof.get("projects", []),
-            "certifications": structured.get("certifications") or existing_prof.get("certifications", []),
+            "headline": structured.get("headline") or (inferred_roles[0] if inferred_roles else ""),
+            "summary": structured.get("summary") or "",
+            "skills": structured.get("skills") or [],
+            "experience": structured.get("experience") or [],
+            "education": structured.get("education") or [],
+            "projects": structured.get("projects") or [],
+            "certifications": structured.get("certifications") or [],
             "updated_at": utc_now(),
         }
         profile = db.upsert("profiles", profile_payload, conflict_cols=["id"])
-        _finish_activity(aid, uid, "completed", f"Verified upload & extracted {len(profile.get('skills', []))} skills from {fname}.")
+        _finish_activity(
+            aid,
+            uid,
+            "completed",
+            f"Verified upload ({ext_meta['extraction_status']}) & extracted {len(profile.get('skills', []))} skills from {fname}.",
+        )
 
         safe_rec = {
             **verified_rec,
@@ -759,6 +786,11 @@ async def upload_resume(
             "file_size": file_size,
             "storage_verified": storage_verified,
             "storage_provider": storage_provider,
+            "extraction_status": ext_meta["extraction_status"],
+            "extracted_at": ext_meta["extracted_at"],
+            "extraction_error": ext_meta["extraction_error"],
+            "missing_sections": ext_meta["missing_sections"],
+            "inferred_roles": inferred_roles,
             "storage_status": "Verified in Supabase Storage" if storage_provider == "supabase_storage" else "Verified in Local Storage",
         }
         if conversation_id:
@@ -804,6 +836,13 @@ async def list_resumes(user: Dict[str, Any] = Depends(get_current_user)) -> Dict
             "file_size": meta.get("file_size", 0),
             "storage_verified": meta.get("storage_verified", True),
             "storage_provider": meta.get("storage_provider", "supabase_storage" if settings.supabase_configured else "local_disk"),
+            "storage_status": "Verified in Supabase Storage" if meta.get("storage_provider") == "supabase_storage" else "Verified in Local Storage",
+            "extraction_status": meta.get("extraction_status", "succeeded" if (r.get("parsed_text") or "").strip() else "failed"),
+            "extracted_at": meta.get("extracted_at") or r.get("updated_at") or r.get("created_at") or "",
+            "extraction_error": meta.get("extraction_error", ""),
+            "missing_sections": meta.get("missing_sections", []),
+            "inferred_roles": meta.get("inferred_roles", []),
+            "content_hash": meta.get("content_hash", ""),
         })
     return {"resumes": safe_list}
 
@@ -846,6 +885,12 @@ async def update_resume(resume_id: str, body: ResumeUpdateRequest, user: Dict[st
         sd["summary"] = body.summary
     if body.skills is not None:
         sd["skills"] = body.skills
+    # Preserve existing _file_meta when frontend sends edited structured_data
+    existing_meta = dict((res.get("structured_data") or {}).get("_file_meta") or {})
+    if existing_meta:
+        merged_meta = dict(sd.get("_file_meta") or {})
+        existing_meta.update(merged_meta)
+        sd["_file_meta"] = existing_meta
 
     layout_meta = sd.get("_layout") or {}
     docx_bytes = _build_docx_from_structured(sd, layout_meta)
@@ -861,6 +906,16 @@ async def update_resume(resume_id: str, body: ResumeUpdateRequest, user: Dict[st
         "updated_at": utc_now(),
     }
     updated = db.update_by_id("resumes", resume_id, uid, updates)
+
+    # Sync edits to an original/master resume back into the user's profile
+    if not res.get("job_id"):
+        prof = db.select_one("profiles", user_id=uid) or {}
+        if prof:
+            prof_updates: Dict[str, Any] = {"updated_at": utc_now()}
+            for key in ("full_name", "phone", "location", "headline", "summary", "skills", "education", "experience", "projects", "certifications"):
+                if key in sd and sd.get(key) is not None:
+                    prof_updates[key] = sd.get(key)
+            db.upsert("profiles", {**prof, **prof_updates, "user_id": uid}, on_conflict="user_id")
     return {"resume": updated}
 
 
@@ -1073,9 +1128,21 @@ async def _build_conversation_snapshot(
     conv_searches = [
         s for s in searches
         if s.get("query") not in ("__CONV__", MONITOR_QUERY_TAG, NOTIF_PREF_QUERY_TAG, "__ALERT_SYNC__", HR_RADAR_QUERY_TAG, WEIGHTS_QUERY_TAG, LINKEDIN_CFG_TAG)
+        and not str(s.get("query") or "").startswith("__SEARCH_RUN__:")
         and isinstance(s.get("filters"), dict)
         and s["filters"].get("conversation_id") == cid
     ]
+    latest_search_run = next(
+        (
+            s.get("filters")
+            for s in searches
+            if str(s.get("query") or "").startswith("__SEARCH_RUN__:")
+            and isinstance(s.get("filters"), dict)
+            and s["filters"].get("type") == "search_run"
+            and s["filters"].get("conversation_id") == cid
+        ),
+        None,
+    )
     monitors = list_monitor_profiles(uid, saved_rows=searches)
     conv_monitor = next((m for m in monitors if m.get("conversation_id") == cid), None)
 
@@ -1136,6 +1203,7 @@ async def _build_conversation_snapshot(
         "outreach": conv_outreach,
         "interviews": conv_interviews,
         "latest_source_statuses": conv_searches[0].get("source_status", []) if conv_searches else [],
+        "latest_search_run": latest_search_run,
         "search_history": conv_searches[:10],
         "monitor": conv_monitor,
         "hr_radar_posts": hr_posts,
@@ -1793,6 +1861,25 @@ async def answer_mock(body: MockInterviewAnswerRequest, user: Dict[str, Any] = D
 @app.get("/api/activities")
 async def list_activities(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     return {"activities": db.select_all("agent_activities", user_id=user["id"], order_by="started_at")}
+
+
+@app.get("/api/search-runs/{run_id}")
+async def get_search_run_endpoint(run_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    from .agents.orchestrator import get_search_run
+    run = get_search_run(user["id"], run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Search run not found.")
+    return {"search_run": run}
+
+
+@app.get("/api/conversations/{conversation_id}/search-run")
+async def get_conversation_search_run_endpoint(
+    conversation_id: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    from .agents.orchestrator import get_latest_search_run
+    run = get_latest_search_run(user["id"], conversation_id)
+    return {"search_run": run}
 
 
 @app.get("/api/agents/status")

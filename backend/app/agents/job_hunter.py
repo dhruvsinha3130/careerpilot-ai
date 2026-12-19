@@ -1722,6 +1722,31 @@ async def run_job_hunter(
     conv = db.get_conversation(user_id, conversation_id) if conversation_id else None
     prefs = merge_effective_preferences(account_prefs_row, (conv or {}).get("preferences"))
 
+    # Resolve the active resume for this conversation (or user's latest original resume)
+    active_resume: Optional[Dict[str, Any]] = None
+    conv_rid = (conv or {}).get("resume_id") or ((conv or {}).get("workflow_state") or {}).get("resume_id")
+    if conv_rid:
+        active_resume = db.select_one("resumes", id=conv_rid, user_id=user_id)
+    if not active_resume:
+        all_resumes = db.select_all("resumes", user_id=user_id, order_by="created_at")
+        originals = [r for r in all_resumes if r.get("is_original")]
+        active_resume = originals[0] if originals else (all_resumes[0] if all_resumes else None)
+    resume_sd = (active_resume or {}).get("structured_data") or {}
+    resume_meta = resume_sd.get("_file_meta") or {}
+    resume_skills_all = list(dict.fromkeys([
+        str(s).strip() for s in [
+            *(resume_sd.get("skills") or []),
+            *(resume_sd.get("programming_languages") or []),
+            *(resume_sd.get("frameworks") or []),
+            *(resume_sd.get("tools") or []),
+            *(resume_sd.get("project_technologies") or []),
+        ] if str(s).strip()
+    ]))
+    resume_inferred_roles = [str(r).strip() for r in (resume_meta.get("inferred_roles") or resume_sd.get("inferred_roles") or []) if str(r).strip()]
+    if not resume_inferred_roles and resume_skills_all:
+        from ..services.resume_parser import infer_roles_from_resume
+        resume_inferred_roles = infer_roles_from_resume(resume_sd)
+
     target_roles_list = [r.strip() for r in (prefs.get("target_roles") or []) if r and r.strip()]
     passed_roles = [r.strip() for r in (roles or []) if r and r.strip()]
     if role.strip() and role.strip().lower() not in [r.lower() for r in target_roles_list] and not passed_roles:
@@ -1729,11 +1754,20 @@ async def run_job_hunter(
     else:
         roles_pool = list(dict.fromkeys([*passed_roles, *([role.strip()] if role.strip() else []), *target_roles_list]))
     if not roles_pool:
-        fallback_h = str(profile.get("headline") or "").strip()
-        roles_pool = [fallback_h] if fallback_h else ["Python Developer", "Software Engineer"]
+        if resume_inferred_roles:
+            roles_pool = resume_inferred_roles[:4]
+        else:
+            fallback_h = str(resume_sd.get("headline") or profile.get("headline") or "").strip()
+            roles_pool = [fallback_h] if fallback_h else ["Software Developer"]
     eff_role = roles_pool[0]
 
-    eff_skills = skills or prefs.get("skills") or profile.get("skills") or []
+    eff_skills = list(dict.fromkeys([
+        *(skills or []),
+        *(prefs.get("skills") or []),
+        *resume_skills_all,
+        *(profile.get("skills") or []),
+    ]))
+    eff_skills_low = [s.lower() for s in eff_skills if len(s.strip()) >= 2]
     pref_locs_raw = [str(l).strip() for l in (prefs.get("preferred_locations") or []) if str(l).strip()]
     eff_location = location.strip() or ", ".join(pref_locs_raw) or profile.get("location") or "India"
     eff_exp = experience_level.strip() or prefs.get("experience_level") or "entry"
@@ -1799,6 +1833,8 @@ async def run_job_hunter(
     # Search primary role on LinkedIn/Internshala and multi-role ATS batch cleanly
     query = eff_role.strip()
     ats_terms = list(roles_pool[:5])
+    if eff_skills:
+        ats_terms.extend([sk for sk in eff_skills[:6] if sk.lower() not in {t.lower() for t in ats_terms}])
     if custom_keywords:
         ats_terms.extend([kw.strip() for kw in re.split(r"[,;]+", custom_keywords) if len(kw.strip()) >= 2][:4])
     ats_query = ", ".join(ats_terms)
@@ -2017,8 +2053,12 @@ async def run_job_hunter(
             kw_rank = 0 if any(k in hay_kw for k in kw_terms) else 1
         w_mode_it = (it.get("work_mode") or _infer_work_mode(it.get("description", ""), it.get("location", ""))).lower().replace("-", "").replace(" ", "")
         wm_rank = 0 if (not pref_work_modes or w_mode_it in {m.replace("-", "").replace(" ", "") for m in pref_work_modes}) else 1
+        skill_hits = 0
+        if eff_skills_low:
+            hay_sk = f"{it.get('title', '')} {' '.join(it.get('required_skills') or [])} {it.get('description', '')[:1000]}".lower()
+            skill_hits = sum(1 for sk in eff_skills_low[:16] if sk in hay_sk)
         _, hrs = classify_freshness(it.get("posted_date", ""))
-        return (kw_rank, ind_rank, wm_rank, city_rank, prio_rank, sim_rank, 0 if hrs is not None else 1, hrs if hrs is not None else 999999.0)
+        return (kw_rank, ind_rank, wm_rank, city_rank, prio_rank, sim_rank, -skill_hits, 0 if hrs is not None else 1, hrs if hrs is not None else 999999.0)
 
     raw_jobs.sort(key=_sort_priority_key)
 
@@ -2379,6 +2419,11 @@ async def run_job_hunter(
         "excluded_jobs": excluded_jobs[:40],
         "excluded_count": len(excluded_jobs),
         "source_statuses": source_statuses,
+        "skills_used": eff_skills[:15],
+        "roles_used": roles_pool[:5],
+        "resume_id": (active_resume or {}).get("id", ""),
+        "resume_version": (active_resume or {}).get("version", 1),
+        "resume_filename": (active_resume or {}).get("title") or (resume_meta.get("filename") if isinstance(resume_meta, dict) else "") or "",
     }
 
 

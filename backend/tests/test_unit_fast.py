@@ -180,3 +180,40 @@ def test_production_config_guards():
         assert "http://localhost:3000" in app_settings.cors_origins
     finally:
         app_settings.APP_ENV, app_settings.JWT_SECRET, app_settings.FRONTEND_URL = prev_env, prev_jwt, prev_f
+
+
+def test_resume_parser_txt_hash_inferred_roles_and_extraction_metadata():
+    from app.services.resume_parser import (
+        compute_extraction_metadata,
+        compute_resume_content_hash,
+        extract_txt_text_and_layout,
+        heuristic_parse_resume,
+        infer_roles_from_resume,
+    )
+
+    sample = (
+        "Aman Gupta\n"
+        "Bengaluru, India | aman@example.com\n"
+        "SKILLS\nPython, FastAPI, SQL, Docker, Machine Learning, PyTorch\n"
+        "PROJECTS\nRAG Copilot - Built with Python, FastAPI, LangChain\n"
+        "EDUCATION\nB.Tech Computer Science, 2025\n"
+    ).encode("utf-8")
+
+    text, layout = extract_txt_text_and_layout(sample)
+    assert "FastAPI" in text
+    assert layout.get("source_format") == "txt"
+    h1 = compute_resume_content_hash(sample)
+    h2 = compute_resume_content_hash(sample)
+    assert len(h1) == 64 and h1 == h2
+
+    parsed = heuristic_parse_resume(text)
+    roles = infer_roles_from_resume(parsed)
+    assert any("Python" in r or "AI" in r or "Backend" in r for r in roles)
+
+    meta_ok = compute_extraction_metadata(text, parsed)
+    assert meta_ok["extraction_status"] in ("succeeded", "partial")
+    assert meta_ok["extracted_at"]
+
+    meta_fail = compute_extraction_metadata("", {}, error="Unreadable scanned PDF")
+    assert meta_fail["extraction_status"] == "failed"
+    assert "Unreadable" in meta_fail["extraction_error"]

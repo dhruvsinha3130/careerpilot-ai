@@ -1,5 +1,7 @@
+import hashlib
 import io
 import re
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Tuple
 from docx import Document
 from pypdf import PdfReader
@@ -106,6 +108,110 @@ def extract_docx_text_and_layout(file_bytes: bytes) -> Tuple[str, Dict[str, Any]
         "has_tables": len(doc.tables) > 0,
     }
     return "\n".join(lines), layout_meta
+
+
+def extract_txt_text_and_layout(file_bytes: bytes) -> Tuple[str, Dict[str, Any]]:
+    text = ""
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            text = file_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    text = text.strip()
+    return text, {
+        "source_format": "txt",
+        "line_count": len([ln for ln in text.splitlines() if ln.strip()]),
+        "char_count": len(text),
+    }
+
+
+def compute_resume_content_hash(file_bytes: bytes) -> str:
+    return hashlib.sha256(file_bytes).hexdigest()
+
+
+def infer_roles_from_resume(structured: Dict[str, Any]) -> List[str]:
+    """Derives target job roles directly from actual resume skills, projects, and experience."""
+    skills_low = {str(s).lower().strip() for s in (structured.get("skills") or [])}
+    proj_tech_low = {str(s).lower().strip() for s in (structured.get("project_technologies") or [])}
+    headline_low = str(structured.get("headline") or "").lower()
+    all_terms = skills_low | proj_tech_low
+    combo = " ".join(all_terms) + " " + headline_low
+
+    roles: List[str] = []
+
+    def _add(r: str) -> None:
+        if r not in roles:
+            roles.append(r)
+
+    if any(k in combo for k in ("agentic ai", "ai agent", "langchain", "rag")):
+        _add("AI Agent Developer")
+    if any(k in combo for k in ("generative ai", "llm", "gemini api", "groq api", "prompt engineering", "hugging face")):
+        _add("Generative AI Engineer")
+    if any(k in combo for k in ("machine learning", "deep learning", "pytorch", "tensorflow", "scikit-learn", "keras", "nlp", "computer vision", "efficientnet", "opencv")):
+        _add("AI/ML Engineer")
+        _add("AI Engineer")
+    if "python" in all_terms:
+        _add("Python Developer")
+    if any(k in all_terms for k in ("fastapi", "django", "flask", "spring boot", "express", "node.js", "go", "rest api", "graphql")):
+        _add("Backend Developer")
+    if any(k in all_terms for k in ("react", "next.js", "node.js", "mongodb")) and any(k in all_terms for k in ("express", "node.js", "python", "fastapi", "django", "postgresql", "mongodb")):
+        _add("Full Stack Developer")
+    elif any(k in all_terms for k in ("react", "next.js", "angular", "vue", "tailwind css")):
+        _add("Frontend Developer")
+    if any(k in all_terms for k in ("power bi", "tableau", "excel")) or ("sql" in all_terms and "pandas" in all_terms):
+        _add("Data Analyst")
+    if "java" in all_terms:
+        _add("Java Developer")
+    if not roles and all_terms:
+        _add("Software Engineer")
+    return roles[:6]
+
+
+def compute_extraction_metadata(text: str, structured: Dict[str, Any], error: str = "") -> Dict[str, Any]:
+    """Produces honest extraction status and missing-section diagnostics."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if error:
+        return {
+            "extraction_status": "failed",
+            "extracted_at": now_iso,
+            "extraction_error": error,
+            "missing_sections": ["skills", "education", "experience", "projects"],
+        }
+    if not (text or "").strip():
+        return {
+            "extraction_status": "failed",
+            "extracted_at": now_iso,
+            "extraction_error": "No readable text found. If this is a scanned image PDF, upload a text-based PDF, DOCX, or TXT file.",
+            "missing_sections": ["skills", "education", "experience", "projects"],
+        }
+    missing: List[str] = []
+    if not structured.get("skills"):
+        missing.append("skills")
+    if not structured.get("education"):
+        missing.append("education")
+    if not (structured.get("experience") or structured.get("internship_experience")):
+        missing.append("experience")
+    if not structured.get("projects"):
+        missing.append("projects")
+    if not structured.get("certifications"):
+        missing.append("certifications")
+
+    core_found = sum(1 for k in ("skills", "education", "projects") if k not in missing) + (
+        1 if (structured.get("experience") or structured.get("internship_experience")) else 0
+    )
+    if core_found >= 3 and len(structured.get("skills") or []) >= 2:
+        status = "succeeded"
+    elif core_found >= 1 or len(text.strip()) >= 80:
+        status = "partial"
+    else:
+        status = "failed"
+    return {
+        "extraction_status": status,
+        "extracted_at": now_iso,
+        "extraction_error": "" if status != "failed" else "Insufficient structured content extracted from resume.",
+        "missing_sections": missing,
+    }
 
 
 def extract_pdf_text_and_layout(file_bytes: bytes) -> Tuple[str, Dict[str, Any]]:

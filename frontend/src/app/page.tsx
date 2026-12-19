@@ -13,6 +13,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Clock,
   Copy,
@@ -172,6 +173,7 @@ export default function IndependentProjectChatWorkspace() {
   const [command, setCommand] = useState("");
   const [sending, setSending] = useState(false);
   const [liveActivities, setLiveActivities] = useState<any[]>([]);
+  const [searchRun, setSearchRun] = useState<any | null>(null);
   const sendStartRef = useRef<number>(0);
   const [lastSearchCmd, setLastSearchCmd] = useState("");
   const [lastSearchMeta, setLastSearchMeta] = useState<{
@@ -275,6 +277,7 @@ export default function IndependentProjectChatWorkspace() {
     setOutreachList([]);
     setInterviews([]);
     setSourceStatuses([]);
+    setSearchRun(null);
     setMonitor(null);
     setHrRadarPosts([]);
     setBatchSummary(null);
@@ -337,6 +340,7 @@ export default function IndependentProjectChatWorkspace() {
     setOutreachList(snap?.outreach || []);
     setInterviews(snap?.interviews || []);
     setSourceStatuses(snap?.latest_source_statuses || []);
+    setSearchRun(snap?.latest_search_run || null);
     const lastSearch = Array.isArray(snap?.search_history) && snap.search_history.length ? snap.search_history[0] : null;
     if (lastSearch) {
       setLastSearchMeta({
@@ -497,10 +501,24 @@ export default function IndependentProjectChatWorkspace() {
       }
     };
     window.addEventListener("cp:conversation-selected", onSelected);
+    const onTabSelected = (e: Event) => {
+      const nextTab = (e as CustomEvent).detail?.tab;
+      if (typeof nextTab === "string" && nextTab) {
+        setTab(nextTab as WorkspaceTab);
+      }
+    };
+    window.addEventListener("cp:tab-selected", onTabSelected);
+    if (typeof window !== "undefined") {
+      const urlTab = new URLSearchParams(window.location.search).get("tab");
+      if (urlTab && ["chat", "agents", "resume", "jobs", "hr_radar", "contacts", "customized", "outreach", "tracker", "interview"].includes(urlTab)) {
+        setTab(urlTab as WorkspaceTab);
+      }
+    }
     return () => {
       abortCtrlRef.current?.abort();
       chatAbortRef.current?.abort();
       window.removeEventListener("cp:conversation-selected", onSelected);
+      window.removeEventListener("cp:tab-selected", onTabSelected);
     };
   }, [loadConversation, resetEmptyState]);
 
@@ -727,8 +745,8 @@ export default function IndependentProjectChatWorkspace() {
   const handleChatFileSelect = async (file: File | null | undefined) => {
     if (!file || uploading) return;
     const ext = file.name.split(".").pop()?.toLowerCase() || "";
-    if (!["pdf", "docx"].includes(ext)) {
-      setError("Only PDF (.pdf) and Word (.docx) resumes are supported.");
+    if (!["pdf", "docx", "txt"].includes(ext)) {
+      setError("Only PDF (.pdf), Word (.docx), and Text (.txt) resumes are supported.");
       return;
     }
     if (file.size > 10 * 1024 * 1024) {
@@ -950,6 +968,9 @@ export default function IndependentProjectChatWorkspace() {
         setLastFailedCmd(text);
         setError(res.action_data.error);
       }
+      if (res?.action_data?.search_run) {
+        setSearchRun(res.action_data.search_run);
+      }
       if (res?.action_data?.intent === "find_jobs" || res?.action_data?.intent === "filter_jobs") {
         const foundCount = Number(res?.action_data?.jobs_count ?? 0);
         const isZero = Boolean(res?.action_data?.zero_results) || foundCount === 0;
@@ -958,9 +979,6 @@ export default function IndependentProjectChatWorkspace() {
           excludedCount: Number(res?.action_data?.excluded_jobs?.length || res?.action_data?.batch_summary?.excluded_count || 0),
           zeroResults: isZero,
         });
-        if (!isZero && foundCount > 0) {
-          setTab("jobs");
-        }
       } else if (res?.action_data?.intent === "hr_radar_discover" || res?.action_data?.intent === "hr_radar_analyze") setTab("hr_radar");
       else if (res?.action_data?.intent === "batch_prepare_top") setTab("tracker");
       else if (res?.action_data?.intent === "research_companies") setTab("contacts");
@@ -1561,7 +1579,7 @@ export default function IndependentProjectChatWorkspace() {
             <input
               ref={fileRef}
               type="file"
-              accept=".pdf,.docx"
+              accept=".pdf,.docx,.txt"
               onChange={(e) => {
                 handleChatFileSelect(e.target.files?.[0]);
                 e.target.value = "";
@@ -2050,10 +2068,10 @@ export default function IndependentProjectChatWorkspace() {
                   </span>
                 </div>
                 <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#F5F5F5]">
-                  What&apos;s your next career move?
+                  Find your next opportunity with CareerPilot AI
                 </h1>
                 <p className="text-xs sm:text-sm text-[#A1A1AA] leading-relaxed">
-                  Command your personal AI career team. Discover verified India jobs, research company HR and referral contacts, tailor your resume, draft emails, and train for interviews inside one isolated project.
+                  Upload your resume and tell us what kind of opportunity you&apos;re looking for.
                 </p>
               </div>
               <div className="flex flex-wrap justify-center gap-2.5 max-w-3xl">
@@ -2139,6 +2157,67 @@ export default function IndependentProjectChatWorkspace() {
                   )}
                 </div>
               ))}
+              {!sending && searchRun && searchRun.status === "completed" && Number(searchRun.results_count || 0) > 0 && (
+                <div className="rounded-xl border border-[#86B99A]/30 bg-[#141414] cp-surface-sheen p-4 space-y-3 cp-msg-enter">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[#86B99A]">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>Your job search is complete!</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTab("jobs")}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E8D27D] hover:bg-[#F0DFA0] text-[#090909] text-xs font-semibold cursor-pointer transition-colors"
+                    >
+                      <span>View All Jobs ({searchRun.results_count})</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                    <div className="p-2 rounded-lg bg-[#101010] border border-[#292929]">
+                      <div className="text-[#71717A]">Discovered</div>
+                      <div className="text-sm font-semibold text-[#F5F5F5]">{searchRun.results_count}</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-[#101010] border border-[#292929]">
+                      <div className="text-[#71717A]">Strong Matches</div>
+                      <div className="text-sm font-semibold text-[#86B99A]">{searchRun.strong_matches ?? 0}</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-[#101010] border border-[#292929]">
+                      <div className="text-[#71717A]">Good Matches</div>
+                      <div className="text-sm font-semibold text-[#E8D27D]">{searchRun.good_matches ?? 0}</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-[#101010] border border-[#292929]">
+                      <div className="text-[#71717A]">HR Signals</div>
+                      <div className="text-sm font-semibold text-[#F5F5F5]">{searchRun.hr_signals ?? 0}</div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#A1A1AA]">
+                    {searchRun.location && <span>Location: <strong className="text-[#F5F5F5]">{searchRun.location}</strong></span>}
+                    {searchRun.resume_filename && <span>Resume: <strong className="text-[#F5F5F5]">{searchRun.resume_filename} (v{searchRun.resume_version || 1})</strong></span>}
+                    {Array.isArray(searchRun.skills_used) && searchRun.skills_used.length > 0 && (
+                      <span>Skills: <strong className="text-[#F5F5F5]">{searchRun.skills_used.slice(0, 6).join(", ")}</strong></span>
+                    )}
+                  </div>
+                </div>
+              )}
+              {!sending && searchRun && searchRun.status === "running" && Array.isArray(searchRun.stages) && (
+                <div className="rounded-xl border border-[#E8D27D]/30 bg-[#141414] cp-surface-sheen p-4 space-y-2 cp-msg-enter">
+                  <div className="flex items-center gap-2 text-xs font-medium text-[#E8D27D]">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Resuming live job search progress...</span>
+                  </div>
+                  <div className="space-y-1 text-[11px]">
+                    {searchRun.stages.map((st: any) => (
+                      <div key={st.key} className="flex items-center justify-between gap-2 text-[#A1A1AA]">
+                        <span>{st.label}</span>
+                        <span className={st.status === "completed" ? "text-[#86B99A]" : st.status === "failed" ? "text-[#E28A8A]" : st.status === "running" ? "text-[#E8D27D]" : "text-[#71717A]"}>
+                          {st.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               {sending && (
                 <div className="rounded-xl border border-[#E8D27D]/30 bg-[#141414] cp-surface-sheen p-4 space-y-3 cp-msg-enter">
                   <div className="flex items-center justify-between gap-2">
@@ -2276,7 +2355,7 @@ export default function IndependentProjectChatWorkspace() {
               <div className="flex flex-wrap gap-2">
                 <SecondaryButton onClick={() => fileRef.current?.click()}>
                   <Upload className="w-3.5 h-3.5 text-[#E8D27D]" />
-                  <span>{resume ? "Replace Resume" : "Upload PDF/DOCX"}</span>
+                  <span>{resume ? "Replace Resume" : "Upload PDF/DOCX/TXT"}</span>
                 </SecondaryButton>
                 {resume && (
                   <>
@@ -2293,6 +2372,37 @@ export default function IndependentProjectChatWorkspace() {
                 )}
               </div>
             </div>
+
+            {resume && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                <div className="p-3 rounded-xl bg-[#141414] border border-[#292929]">
+                  <div className="text-[10px] text-[#71717A]">Upload Status</div>
+                  <div className="font-medium text-[#86B99A] mt-0.5">Upload successful</div>
+                </div>
+                <div className="p-3 rounded-xl bg-[#141414] border border-[#292929]">
+                  <div className="text-[10px] text-[#71717A]">Extraction Status</div>
+                  <div className={`font-medium mt-0.5 ${
+                    (resume.extraction_status || resume.structured_data?._file_meta?.extraction_status) === "failed"
+                      ? "text-[#E28A8A]"
+                      : (resume.extraction_status || resume.structured_data?._file_meta?.extraction_status) === "partial"
+                      ? "text-[#DDBB72]"
+                      : "text-[#86B99A]"
+                  }`}>
+                    {(resume.extraction_status || resume.structured_data?._file_meta?.extraction_status) === "failed"
+                      ? "Extraction failed"
+                      : (resume.extraction_status || resume.structured_data?._file_meta?.extraction_status) === "partial"
+                      ? "Extraction partially successful"
+                      : "Extraction successful"}
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-[#141414] border border-[#292929]">
+                  <div className="text-[10px] text-[#71717A]">Inferred Target Roles</div>
+                  <div className="font-medium text-[#E8D27D] mt-0.5 truncate">
+                    {((resume.inferred_roles || resume.structured_data?._file_meta?.inferred_roles) || []).slice(0, 3).join(", ") || "Pending analysis"}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {busyKey === "analyze" && (
               <div className="rounded-xl border border-[#E8D27D]/30 bg-[#141414] p-4 space-y-2.5 cp-msg-enter">
@@ -3627,10 +3737,12 @@ export default function IndependentProjectChatWorkspace() {
         )}
       </div>
 
-      {/* Persistent Bottom ChatGPT Composer */}
-      <div className="sticky bottom-0 pt-2 bg-[#101010]/95 backdrop-blur">
-        {composer}
-      </div>
+      {/* Chat Composer ONLY on Chat tab */}
+      {tab === "chat" && (
+        <div className="sticky bottom-0 pt-2 bg-[#101010]/95 backdrop-blur">
+          {composer}
+        </div>
+      )}
 
       {/* Explicit Gmail Send Confirmation Modal */}
       {confirmSendDrafts.length > 0 && (

@@ -4,10 +4,14 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
+  Briefcase,
   Check,
-  Cpu,
   Edit3,
+  FileText,
+  GraduationCap,
+  KanbanSquare,
   LogOut,
+  Mail,
   Menu,
   MessageSquarePlus,
   PanelLeftClose,
@@ -17,6 +21,7 @@ import {
   Settings,
   Trash2,
   User,
+  Users,
   X,
 } from "lucide-react";
 import {
@@ -565,17 +570,42 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             </div>
           )}
 
-          <Link
-            href="/agents"
-            onClick={() => setMobileOpen(false)}
-            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all duration-150 ${pathname === "/agents"
-              ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30"
-              : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
-              }`}
-          >
-            <Cpu className="w-4 h-4 shrink-0 text-[#E8D27D]/85" />
-            {!sidebarCollapsed && <span>Agent Center</span>}
-          </Link>
+          {!sidebarCollapsed && (
+            <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#71717A]">
+              Workspace
+            </div>
+          )}
+          {([
+            { id: "resume", label: "Resume Profile", icon: FileText },
+            { id: "jobs", label: "Jobs", icon: Briefcase },
+            { id: "contacts", label: "HR & Contacts", icon: Users },
+            { id: "outreach", label: "Cold Emails", icon: Mail },
+            { id: "tracker", label: "Apply & Status", icon: KanbanSquare },
+            { id: "interview", label: "Interview Prep", icon: GraduationCap },
+          ] as const).map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setMobileOpen(false);
+                  if (pathname === "/") {
+                    window.dispatchEvent(new CustomEvent("cp:tab-selected", { detail: { tab: item.id } }));
+                  } else {
+                    router.push(`/?tab=${item.id}`);
+                  }
+                }}
+                className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919] transition-all duration-150 cursor-pointer"
+                title={item.label}
+              >
+                <Icon className="w-4 h-4 shrink-0 text-[#E8D27D]/75" />
+                {!sidebarCollapsed && <span>{item.label}</span>}
+              </button>
+            );
+          })}
+
+          <div className="h-px bg-[#222222] my-1" />
 
           <Link
             href="/settings"
