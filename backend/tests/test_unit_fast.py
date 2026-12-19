@@ -225,9 +225,38 @@ def test_match_categories_decoupled_from_freshness_and_hr_company_signals():
     cat_older, _ = jm._categorize_priority(82, eligible=True, is_expired=False, freshness_bucket="Posted within the last 30 days")
     assert cat_fresh == cat_older == "Strong Match"
     assert jm._categorize_score(90) == "Excellent Match"
-    assert jm._categorize_score(65) == "Good Match"
+    assert jm._categorize_score(75) == "Strong Match"
+    assert jm._categorize_score(60) == "Good Match"
     assert jm._categorize_score(45) == "Partial Match"
-    assert jm._categorize_score(25) == "Low Match"
+    assert jm._categorize_score(25) == "Low Relevance"
+
+    # Unrelated accounting/finance roles must NOT match Python/Data/AI queries
+    assert jh._matches_query_terms("Data Analyst, Python Developer", "Accounts Payable Analyst", "SQL Excel invoices") is False
+    assert jh._matches_query_terms("Data Analyst, AI/ML Engineer", "Corporate Accounting Analyst", "GL reconciliation") is False
+    assert jh.check_role_eligibility("Accounts Payable Analyst", "Invoice processing", ["Data Analyst", "Python Developer"])[0] is False
+    assert jh.check_role_eligibility("Corporate Accounting Analyst", "Month-end close", ["AI/ML Engineer"])[0] is False
+
+    # Misleading senior titles (SDE III, Staff Engineer, L5) must NOT be fresher-eligible
+    sde3 = jh.analyze_experience_eligibility("SDE III - Backend", "Build scalable services in Python.", "")
+    assert sde3["freshers_eligible"] is False
+    assert sde3["min_years_required"] >= 3.0
+    staff = jh.analyze_experience_eligibility("Staff Software Engineer", "Distributed systems", "")
+    assert staff["freshers_eligible"] is False
+    sde1 = jh.analyze_experience_eligibility("SDE I - Python (Fresher)", "Freshers welcome 0-1 years.", "")
+    assert sde1["freshers_eligible"] is True
+
+    # Stale 'running' search run reconciles cleanly to retryable 'failed'
+    from app.agents.orchestrator import _reconcile_stale_search_run
+    stale_run = {
+        "type": "search_run",
+        "run_id": "stale-test-id",
+        "status": "running",
+        "updated_at": "2025-01-01T00:00:00+00:00",
+        "stages": [{"key": "discover", "label": "Searching", "status": "running", "detail": ""}],
+    }
+    rec = _reconcile_stale_search_run("nonexistent-user", stale_run, max_age_seconds=60)
+    assert rec["status"] == "failed"
+    assert "interrupted" in rec["error"].lower()
 
     # Verified active-hiring signals derive strictly from real discovered job records
     from app.agents.hr_radar import _build_company_hiring_signals

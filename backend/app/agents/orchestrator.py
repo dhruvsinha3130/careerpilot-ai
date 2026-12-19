@@ -102,12 +102,36 @@ def set_search_run_stage(user_id: str, run: Dict[str, Any], key: str, status: st
     return _persist_search_run_record(user_id, run)
 
 
+def _reconcile_stale_search_run(user_id: str, run: Dict[str, Any], max_age_seconds: int = 150) -> Dict[str, Any]:
+    """Convert abandoned 'running' runs (e.g. after server sleep/restart) into clean retryable 'failed' state."""
+    if not isinstance(run, dict) or run.get("status") != "running":
+        return run
+    updated = str(run.get("updated_at") or run.get("started_at") or "")
+    try:
+        st_dt = datetime.fromisoformat(updated.replace("Z", "+00:00"))
+        if (datetime.now(timezone.utc) - st_dt).total_seconds() > max_age_seconds:
+            run = dict(run)
+            run["status"] = "failed"
+            run["error"] = "Search was interrupted because the server restarted or went to sleep. Click Retry to run again."
+            run["completed_at"] = utc_now()
+            for st in run.get("stages") or []:
+                if st.get("status") == "running":
+                    st["status"] = "failed"
+                    st["detail"] = "Interrupted — retry available."
+            _persist_search_run_record(user_id, run)
+    except Exception:
+        pass
+    return run
+
+
 def get_search_run(user_id: str, run_id: str) -> Optional[Dict[str, Any]]:
     row = db.select_one("saved_searches", id=run_id, user_id=user_id)
     if not row or not str(row.get("query") or "").startswith(SEARCH_RUN_PREFIX):
         return None
     f = row.get("filters")
-    return f if isinstance(f, dict) and f.get("type") == "search_run" else None
+    if not isinstance(f, dict) or f.get("type") != "search_run":
+        return None
+    return _reconcile_stale_search_run(user_id, f)
 
 
 def get_latest_search_run(user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
@@ -118,7 +142,7 @@ def get_latest_search_run(user_id: str, conversation_id: str) -> Optional[Dict[s
         f = row.get("filters") or {}
         if isinstance(f, dict) and f.get("type") == "search_run":
             if not conversation_id or f.get("conversation_id") == conversation_id:
-                return f
+                return _reconcile_stale_search_run(user_id, f)
     return None
 
 
@@ -572,7 +596,27 @@ async def handle_careerpilot_command(
     if conv and conv.get("title") in ("New Job Search", "New Chat", ""):
         db.update_conversation(user_id, conv_id, {"title": _auto_title_from_command(command)})
 
-    # Store user message scoped to conversation_id
+    parsed = await parse_command(user_id, command)
+    intent = parsed.get("intent", "general_chat")
+    params = parsed.get("params") or {}
+
+    # Deduplicate in-flight identical searches BEFORE persisting a duplicate user/assistant message
+    if intent == "find_jobs":
+        idem_key = _make_search_run_idempotency_key(user_id, conv_id or "", command)
+        existing_run = find_inflight_search_run(user_id, idem_key, max_age_seconds=120)
+        if existing_run:
+            return {
+                "reply": "A matching job search is already running in this conversation.",
+                "action_data": {
+                    "intent": "find_jobs",
+                    "conversation_id": conv_id,
+                    "duplicate_prevented": True,
+                    "search_run": existing_run,
+                },
+                "conversation_id": conv_id,
+            }
+
+    # Store user message scoped to conversation_id (only after idempotency guard passes)
     db.upsert(
         "chat_messages",
         {
@@ -586,9 +630,6 @@ async def handle_careerpilot_command(
     )
 
     master_aid = _log_activity(user_id, "CareerPilot", command, "running", 20, "Understanding command & checking conversation context...")
-    parsed = await parse_command(user_id, command)
-    intent = parsed.get("intent", "general_chat")
-    params = parsed.get("params") or {}
 
     all_jobs_user = db.select_all("jobs", user_id=user_id, order_by="match_score")
     if conv:
@@ -638,21 +679,6 @@ async def handle_careerpilot_command(
 
     try:
         if intent == "find_jobs":
-            idem_key = _make_search_run_idempotency_key(user_id, conv_id or "", command)
-            existing_run = find_inflight_search_run(user_id, idem_key, max_age_seconds=90)
-            if existing_run:
-                _finish_activity(master_aid, user_id, "completed", "Duplicate search prevented — active run already in progress.")
-                return {
-                    "reply": "A matching job search is already running in this conversation. Tracking live progress below.",
-                    "action_data": {
-                        "intent": "find_jobs",
-                        "conversation_id": conv_id,
-                        "duplicate_prevented": True,
-                        "search_run": existing_run,
-                    },
-                    "conversation_id": conv_id,
-                }
-
             run = create_search_run(user_id, conv_id or "", command)
             run = set_search_run_stage(user_id, run, "resume", "completed", "Checked active conversation resume.")
             run = set_search_run_stage(user_id, run, "skills", "completed", "Loaded extracted skills & project stack.")
@@ -754,14 +780,25 @@ async def handle_careerpilot_command(
             except Exception:
                 pass
 
-            # Match categories decoupled from freshness: Excellent (86+), Strong (74+), Good (58+), Partial (40+), Low
-            strong = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and j.get("match_score", 0) >= 74)
-            good = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and 58 <= j.get("match_score", 0) < 74)
-            other_m = max(0, len(scored) - strong - good)
+            # Single authoritative 5-tier counts matching Phase 3 spec:
+            # Excellent: 85+, Strong: 70–84, Good: 55–69, Partial: 40–54, Low Relevance: <40
+            excellent_m = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and j.get("match_score", 0) >= 85)
+            strong_only = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and 70 <= j.get("match_score", 0) < 85)
+            good = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and 55 <= j.get("match_score", 0) < 70)
+            partial_m = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and 40 <= j.get("match_score", 0) < 55)
+            low_m = max(0, len(scored) - excellent_m - strong_only - good - partial_m)
+            strong = excellent_m + strong_only
+            relevant_m = excellent_m + strong_only + good
+            other_m = partial_m + low_m
+
             run["results_count"] = len(scored)
+            run["relevant_count"] = relevant_m
             run["raw_retrieved_count"] = int(search_res.get("raw_retrieved_count") or len(scored))
+            run["excellent_matches"] = excellent_m
             run["strong_matches"] = strong
             run["good_matches"] = good
+            run["partial_matches"] = partial_m
+            run["low_matches"] = low_m
             run["other_matches"] = other_m
             run["hr_signals"] = hr_found
             run["contacts_synced"] = contacts_synced
@@ -805,9 +842,13 @@ async def handle_careerpilot_command(
             action_data["search_run"] = run
             action_data["summary_card"] = {
                 "total": len(scored),
+                "relevant_count": relevant_m,
                 "raw_retrieved": int(search_res.get("raw_retrieved_count") or len(scored)),
+                "excellent_matches": excellent_m,
                 "strong_matches": strong,
                 "good_matches": good,
+                "partial_matches": partial_m,
+                "low_matches": low_m,
                 "other_matches": other_m,
                 "hr_signals": hr_found,
                 "contacts_synced": contacts_synced,

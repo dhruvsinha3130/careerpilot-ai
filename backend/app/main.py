@@ -1143,6 +1143,9 @@ async def _build_conversation_snapshot(
         ),
         None,
     )
+    if latest_search_run:
+        from .agents.orchestrator import _reconcile_stale_search_run
+        latest_search_run = _reconcile_stale_search_run(uid, latest_search_run)
     monitors = list_monitor_profiles(uid, saved_rows=searches)
     conv_monitor = next((m for m in monitors if m.get("conversation_id") == cid), None)
 

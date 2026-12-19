@@ -196,9 +196,14 @@ def analyze_experience_eligibility(title: str, desc: str, exp_req: str = "") -> 
     senior_title = any(
         re.search(r"\b" + re.escape(k) + r"\b", t_low)
         for k in (
-            "senior", "sr", "staff", "principal", "lead", "architect", "manager",
-            "deputy manager", "assistant manager", "director", "vp", "head",
+            "senior", "sr", "staff", "principal", "distinguished", "fellow", "lead", "architect", "manager",
+            "deputy manager", "assistant manager", "director", "vp", "avp", "svp", "evp", "head",
             "chief", "coo", "ceo", "cto", "partner",
+            "sde ii", "sde-ii", "sde 2", "sde-2", "sde iii", "sde-iii", "sde 3", "sde-3", "sde iv", "sde 4",
+            "swe ii", "swe-ii", "swe 2", "swe iii", "swe-iii", "swe 3",
+            "engineer ii", "engineer iii", "engineer iv", "engineer 3", "engineer 4",
+            "developer iii", "developer iv", "analyst iii", "specialist iii",
+            "l5", "l6", "l7", "e5", "e6", "ic4", "ic5", "ic6",
         )
     )
     has_intern_word = bool(re.search(r"\bintern(?:ship|ships|s)?\b", combo))
@@ -477,6 +482,12 @@ NON_TECH_ROLE_KEYWORDS = (
     "relationship manager", "territory account", "financial analyst", "finance systems",
     "functional sme", "real estate", "workplace services", "solutions architect",
     "forward deployed", "pre-sales", "presales",
+    "accounts payable", "accounts receivable", "corporate accounting", "accounting analyst",
+    "accountant", "bookkeep", "billing analyst", "treasury", "procurement",
+    "statutory", "reconciliation", "tax analyst", "compensation analyst", "benefits analyst",
+    "hr analyst", "people analyst", "audit analyst", "compliance analyst", "credit analyst",
+    "collections", "revenue operations", "sales operations", "deal desk", "order management",
+    "payroll specialist", "expense analyst", "fp&a", "gl accountant", "ap specialist", "ar specialist",
 )
 
 
@@ -1182,8 +1193,11 @@ def _matches_query_terms(query: str, title: str, desc_head: str = "") -> bool:
         return True
     title_low = (title or "").lower()
     hay = f"{title_low} {desc_head}".lower()
-    # Prevent non-tech corporate/audit/sales/collections titles from matching generic "intern"/"engineer"/"data" boilerplate
-    if any(bad in title_low for bad in ("internal audit", "chartered accountant", "tax", "payroll", "account executive", "sales executive", "business development", "telecaller", "collections", "resilience manager", "engagement manager", "assistant program manager")) and not any(k in query.lower() for k in ("audit", "finance", "sales", "tax", "collections", "program manager")):
+    # Prevent non-tech corporate/accounting/audit/sales/collections titles from matching generic "analyst"/"intern"/"data" boilerplate
+    wants_business = any(k in query.lower() for k in ("business", "sales", "operations", "marketing", "product manager", "hr", "finance", "accounting", "audit", "tax"))
+    if not wants_business and any(bad in title_low for bad in NON_TECH_ROLE_KEYWORDS):
+        return False
+    if not wants_business and any(bad in title_low for bad in ("internal audit", "chartered accountant", "tax", "payroll", "account executive", "sales executive", "business development", "telecaller", "collections", "resilience manager", "engagement manager", "assistant program manager", "accounting", "accounts payable", "accounts receivable", "procurement", "treasury", "bookkeep", "fp&a")):
         return False
     specific = [t for t in tokens if t not in ("intern", "junior", "fresher", "entry", "level", "developer", "engineer", "solution")]
     check_terms = specific or tokens
@@ -1193,7 +1207,7 @@ def _matches_query_terms(query: str, title: str, desc_head: str = "") -> bool:
     desc_hit = any(re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", hay) for t in check_terms)
     if not desc_hit:
         return False
-    wants_business = any(k in query.lower() for k in ("business", "sales", "operations", "marketing", "product manager", "hr"))
+    # Prevent duplicate 'wants_business' line below
     if wants_business:
         return True
     return bool(re.search(r"\b(engineer|developer|scientist|analyst|architect|sde|swe|mts|programmer|intern|trainee|software|data|ml|ai|python|java|stack|backend|frontend|devops|cloud|technical)\b", title_low))
@@ -1208,7 +1222,7 @@ async def _fetch_greenhouse_boards(query: str, location: str, limit: int = 12) -
     ]
     loc_low = location.lower().strip()
     wants_ind = not any(k in loc_low for k in ("usa", "united states", "uk", "europe", "canada", "international"))
-    per_company_cap = max(4, (limit + 3) // 4)
+    per_company_cap = max(2, min(3, (limit + 5) // 6))
     india_buckets: List[List[Dict[str, Any]]] = []
     remote_buckets: List[List[Dict[str, Any]]] = []
     try:
@@ -1311,10 +1325,11 @@ async def _fetch_ashby_boards(query: str, location: str, limit: int = 12) -> Tup
     boards = [
         "sarvam", "composio", "supabase", "elevenlabs", "anyscale",
         "perplexity", "replit", "langchain", "cohere", "posthog", "resend",
+        "modal", "linear", "deepgram", "llamaindex",
     ]
     loc_low = location.lower().strip()
     wants_ind = not any(k in loc_low for k in ("usa", "united states", "uk", "europe", "canada", "international"))
-    per_company_cap = max(4, (limit + 3) // 4)
+    per_company_cap = max(2, min(3, (limit + 5) // 6))
     india_buckets: List[List[Dict[str, Any]]] = []
     remote_buckets: List[List[Dict[str, Any]]] = []
     try:
@@ -1454,10 +1469,13 @@ def _expand_related_roles(role: str) -> List[str]:
 
 async def _fetch_lever_boards(query: str, location: str, limit: int = 12) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Queries public Lever JSON postings API for India-active company career openings."""
-    boards = ["meesho", "cred", "hevodata", "pocketfm", "fampay", "zeta", "atlassian"]
+    boards = [
+        "meesho", "cred", "hevodata", "pocketfm", "fampay", "zeta", "atlassian",
+        "paytm", "khatabook", "moengage", "freshworks", "razorpay",
+    ]
     loc_low = location.lower().strip()
     wants_ind = not any(k in loc_low for k in ("usa", "united states", "uk", "europe", "canada", "international"))
-    per_company_cap = max(4, (limit + 3) // 4)
+    per_company_cap = max(2, min(3, (limit + 5) // 6))
     india_buckets: List[List[Dict[str, Any]]] = []
     remote_buckets: List[List[Dict[str, Any]]] = []
     try:

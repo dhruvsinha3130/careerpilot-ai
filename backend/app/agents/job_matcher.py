@@ -15,14 +15,14 @@ from .job_hunter import (
 )
 
 # Stage B exact scoring weights (total = 100):
-# Core technical skills: 30%, Project relevance: 25%, Role/title relevance: 15%,
-# Experience eligibility: 15%, Education eligibility: 10%, Location/work-mode: 5%.
+# Core technical skills: 30%, Project & practical relevance: 25%, Job role relevance: 20%,
+# Experience eligibility: 15%, Education eligibility: 5%, Location/work-mode: 5%.
 DEFAULT_PRIORITY_WEIGHTS = {
     "skills": 30,
     "projects": 25,
-    "role": 15,
+    "role": 20,
     "eligibility": 15,
-    "education": 10,
+    "education": 5,
     "location": 5,
 }
 
@@ -84,16 +84,18 @@ def save_scoring_weights(user_id: str, weights: Dict[str, int]) -> Dict[str, int
 
 def _categorize_priority(score: int, eligible: bool, is_expired: bool, freshness_bucket: str) -> Tuple[str, str]:
     """Classify match category purely on resume relevance (separate from freshness)."""
-    if is_expired or not eligible:
-        return "Low Match" if not is_expired else "Rejected", "Rejected: Not eligible or expired"
+    if is_expired:
+        return "Rejected", "Rejected: Expired or closed"
+    if not eligible:
+        return "Low Relevance", "Low Relevance: Eligibility or role mismatch"
     cat = _categorize_score(score)
-    if score >= 88:
+    if score >= 85:
         prio = "Priority A: Apply immediately"
-    elif score >= 75:
+    elif score >= 70:
         prio = "Priority A: Strong fit" if ("24 hours" in freshness_bucket or "3 days" in freshness_bucket) else "Priority B: Strong match"
-    elif score >= 60:
+    elif score >= 55:
         prio = "Priority B: Good match"
-    elif score >= 42:
+    elif score >= 40:
         prio = "Priority C: Partial match"
     else:
         prio = "Priority D: Low relevance"
@@ -101,15 +103,15 @@ def _categorize_priority(score: int, eligible: bool, is_expired: bool, freshness
 
 
 def _categorize_score(score: int) -> str:
-    if score >= 86:
+    if score >= 85:
         return "Excellent Match"
-    if score >= 74:
+    if score >= 70:
         return "Strong Match"
-    if score >= 58:
+    if score >= 55:
         return "Good Match"
     if score >= 40:
         return "Partial Match"
-    return "Low Match"
+    return "Low Relevance"
 
 
 def evaluate_role_readiness(

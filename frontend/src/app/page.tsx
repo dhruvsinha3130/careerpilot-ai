@@ -317,7 +317,15 @@ export default function IndependentProjectChatWorkspace() {
       convCacheRef.current.set(c.id, snap);
     }
     setConversation(c);
-    const snapMsgs = snap?.messages || [];
+    const snapMsgsRaw: any[] = snap?.messages || [];
+    const seenMsgIds = new Set<string>();
+    const snapMsgs = snapMsgsRaw.filter((m) => {
+      const mid = m?.id;
+      if (!mid) return true;
+      if (seenMsgIds.has(mid)) return false;
+      seenMsgIds.add(mid);
+      return true;
+    });
     setMessages(snapMsgs);
     setHasMoreMessages(Boolean(snap?.has_more_messages));
     setResume(snap?.resume || null);
@@ -1347,12 +1355,12 @@ export default function IndependentProjectChatWorkspace() {
       const st = (j.application_status || "").toLowerCase();
 
       if (freshFilter === "skipped") {
-        if (!isIneligible && !["rejected", "skipped", "expired"].includes(st)) return false;
+        if (!isIneligible && !["rejected", "skipped", "expired"].includes(st) && (j.match_score ?? 0) >= 40) return false;
       } else if (freshFilter === "applied") {
         if (st !== "applied") return false;
       } else {
-        // Default Recommended / Active views exclude mandatory 5+yr / ineligible listings!
-        if (isIneligible) return false;
+        // Default Recommended / Active views exclude mandatory 5+yr / ineligible AND Low Relevance (<40%) listings
+        if (isIneligible || ((mb.score_calculated !== false) && (j.match_score ?? 0) < 40)) return false;
       }
 
       if (freshFilter === "24h" && !fb.includes("24 hours")) return false;
@@ -2140,11 +2148,11 @@ export default function IndependentProjectChatWorkspace() {
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
                     <div className="p-2 rounded-lg bg-[#101010] border border-[#292929]">
-                      <div className="text-[#71717A]">Discovered</div>
+                      <div className="text-[#71717A]">Saved Jobs</div>
                       <div className="text-sm font-semibold text-[#F5F5F5]">{searchRun.results_count}</div>
                     </div>
                     <div className="p-2 rounded-lg bg-[#101010] border border-[#292929]">
-                      <div className="text-[#71717A]">Strong Matches</div>
+                      <div className="text-[#71717A]">Strong / Excellent</div>
                       <div className="text-sm font-semibold text-[#86B99A]">{searchRun.strong_matches ?? 0}</div>
                     </div>
                     <div className="p-2 rounded-lg bg-[#101010] border border-[#292929]">
@@ -2165,17 +2173,44 @@ export default function IndependentProjectChatWorkspace() {
                   </div>
                 </div>
               )}
+              {!sending && searchRun && searchRun.status === "failed" && (
+                <div className="rounded-xl border border-[#E28A8A]/35 bg-[#191212] p-4 flex flex-wrap items-center justify-between gap-3 cp-msg-enter">
+                  <div className="space-y-0.5 text-xs min-w-0">
+                    <div className="font-semibold text-[#E28A8A]">Search interrupted — retry available</div>
+                    <p className="text-[#A1A1AA] text-[11px]">
+                      {searchRun.error || "The previous search could not complete. Your saved jobs and resume are safe."}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => sendCommand(searchRun.command || "Find 20 jobs", convId || undefined)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E8D27D] hover:bg-[#F0DFA0] text-[#090909] text-xs font-semibold cursor-pointer shrink-0"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry Search</span>
+                  </button>
+                </div>
+              )}
               {!sending && searchRun && searchRun.status === "running" && Array.isArray(searchRun.stages) && (
-                <div className="rounded-xl border border-[#E8D27D]/30 bg-[#141414] cp-surface-sheen p-4 space-y-2 cp-msg-enter">
-                  <div className="flex items-center gap-2 text-xs font-medium text-[#E8D27D]">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Resuming live job search progress...</span>
+                <div className="rounded-xl border border-[#E8D27D]/30 bg-[#141414] p-3.5 space-y-2 cp-msg-enter">
+                  <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#E8D27D]">
+                    <span className="inline-flex items-center gap-2">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Search in progress...</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => convId && loadConversation(convId, true)}
+                      className="text-[11px] text-[#A1A1AA] hover:text-[#E8D27D] cursor-pointer"
+                    >
+                      Refresh status
+                    </button>
                   </div>
                   <div className="space-y-1 text-[11px]">
-                    {searchRun.stages.map((st: any) => (
+                    {searchRun.stages.filter((st: any) => st.status !== "pending").map((st: any) => (
                       <div key={st.key} className="flex items-center justify-between gap-2 text-[#A1A1AA]">
                         <span>{st.label}</span>
-                        <span className={st.status === "completed" ? "text-[#86B99A]" : st.status === "failed" ? "text-[#E28A8A]" : st.status === "running" ? "text-[#E8D27D]" : "text-[#71717A]"}>
+                        <span className={st.status === "completed" ? "text-[#86B99A]" : st.status === "failed" ? "text-[#E28A8A]" : "text-[#E8D27D]"}>
                           {st.status}
                         </span>
                       </div>
@@ -2459,11 +2494,11 @@ export default function IndependentProjectChatWorkspace() {
             {batchSummary && jobs.length > 0 && (
               <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 text-xs">
                 {[
-                  ["Total Jobs", jobs.length],
-                  ["Strong Matches", jobs.filter((j) => Number(j.match_score || 0) >= 74).length],
+                  ["Relevant Jobs", jobs.filter((j) => (j.match_breakdown?.score_calculated === false) || (j.match_score ?? 0) >= 40).length],
+                  ["Excellent / Strong", jobs.filter((j) => Number(j.match_score || 0) >= 70).length],
+                  ["Good Matches", jobs.filter((j) => Number(j.match_score || 0) >= 55 && Number(j.match_score || 0) < 70).length],
                   ["Fresher Friendly", batchSummary.zero_to_one_eligible],
                   ["Remote Jobs", jobs.filter((j) => String(j.work_mode || "").toLowerCase().includes("remote") || String(j.location || "").toLowerCase().includes("remote")).length],
-                  ["New This Week", batchSummary.fresh_jobs_24h],
                   ["Saved Jobs", selectedJobs.length],
                 ].map(([lbl, val]) => (
                   <div key={String(lbl)} className="p-2.5 rounded-xl bg-[#141414] border border-[#292929]">
@@ -2478,11 +2513,12 @@ export default function IndependentProjectChatWorkspace() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-[#F5F5F5]">
-                    Jobs ({filteredJobs.length})
+                    Jobs ({filteredJobs.length}
+                    {filteredJobs.length !== jobs.length ? ` of ${jobs.length} persisted` : ""})
                     {selectedJobs.length > 0 ? ` · ${selectedJobs.length} saved` : ""}
                   </h2>
                   <p className="text-[11px] text-[#71717A]">
-                    CareerPilot searched multiple job sources and found {jobs.length} verified relevant {jobs.length === 1 ? "opportunity" : "opportunities"}.
+                    Showing relevant opportunities (Low Relevance roles below 40% are hidden by default).
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -2587,7 +2623,7 @@ export default function IndependentProjectChatWorkspace() {
                     onClick={() => setShowSourcesTable((v) => !v)}
                     className="text-[11px] text-[#E8D27D] hover:underline cursor-pointer"
                   >
-                    {showSourcesTable ? "Hide search coverage" : "Search coverage and sources"}
+                    {showSourcesTable ? "Hide search details" : "Search details"}
                   </button>
                 )}
               </div>
