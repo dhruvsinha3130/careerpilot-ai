@@ -189,6 +189,15 @@ def _ensure_user_records(user_id: Optional[str], email: str, full_name: str = ""
         pass
 
 
+async def _ensure_user_records_async(user_id: Optional[str], email: str, full_name: str = "") -> None:
+    if not user_id:
+        return
+    if db.active_mode == "supabase":
+        await asyncio.to_thread(_ensure_user_records, user_id, email, full_name)
+    else:
+        _ensure_user_records(user_id, email, full_name)
+
+
 def _create_local_token(user_id: str, email: str, full_name: str = "", kind: str = "access", days: int = 7) -> str:
     now = datetime.now(timezone.utc)
     payload = {
@@ -268,7 +277,7 @@ async def register_user(email: str, password: str, full_name: str = "") -> Dict[
                 }
 
             if user_id:
-                _ensure_user_records(user_id, email, full_name)
+                await _ensure_user_records_async(user_id, email, full_name)
             _record_window(_SIGNUP_DEDUP_TIMESTAMPS, email)
 
             return {
@@ -399,7 +408,7 @@ async def login_user(email: str, password: str) -> Dict[str, Any]:
         user_obj = data.get("user") or data
         user_id = user_obj.get("id")
         full_name = (user_obj.get("user_metadata") or {}).get("full_name", "")
-        _ensure_user_records(user_id, email, full_name)
+        await _ensure_user_records_async(user_id, email, full_name)
         expires_in = data.get("expires_in")
         return {
             "user": {"id": user_id, "email": email, "full_name": full_name},
@@ -445,7 +454,7 @@ async def refresh_user_session(refresh_token: str) -> Dict[str, Any]:
                 detail="Authentication service temporarily unreachable. Your session was preserved.",
             )
 
-        if resp.status_code >= 500:
+        if resp.status_code >= 500 or resp.status_code == 429:
             raise HTTPException(
                 status_code=503,
                 detail="Authentication service temporarily unavailable. Your session was preserved.",
@@ -464,7 +473,7 @@ async def refresh_user_session(refresh_token: str) -> Dict[str, Any]:
         email = user_obj.get("email", "")
         full_name = (user_obj.get("user_metadata") or {}).get("full_name", "")
         if user_id and email:
-            _ensure_user_records(user_id, email, full_name)
+            await _ensure_user_records_async(user_id, email, full_name)
         expires_in = data.get("expires_in")
         return {
             "user": {"id": user_id, "email": email, "full_name": full_name},
@@ -525,7 +534,7 @@ async def verify_email_callback(
         uid = user_obj.get("id", "")
         email = user_obj.get("email", "")
         full_name = (user_obj.get("user_metadata") or {}).get("full_name", "")
-        _ensure_user_records(uid, email, full_name)
+        await _ensure_user_records_async(uid, email, full_name)
         expires_in = data.get("expires_in")
         return {
             "verified": True,
@@ -559,7 +568,7 @@ async def verify_email_callback(
         uid = u.get("id", "")
         email = u.get("email", "")
         full_name = (u.get("user_metadata") or {}).get("full_name", "")
-        _ensure_user_records(uid, email, full_name)
+        await _ensure_user_records_async(uid, email, full_name)
         return {
             "verified": True,
             "user": {"id": uid, "email": email, "full_name": full_name},
@@ -615,7 +624,7 @@ async def verify_token(token: str) -> Dict[str, Any]:
                         "email": u.get("email", ""),
                         "full_name": (u.get("user_metadata") or {}).get("full_name", ""),
                     }
-                if resp.status_code >= 500:
+                if resp.status_code >= 500 or resp.status_code == 429:
                     raise HTTPException(
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                         detail="Authentication check temporarily unavailable.",

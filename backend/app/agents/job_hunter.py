@@ -501,8 +501,8 @@ def check_role_eligibility(title: str, description: str = "", target_roles: Opti
         for bad in NON_TECH_ROLE_KEYWORDS:
             if bad in t_low:
                 return False, f"Unrelated non-technical role excluded ('{bad}' in title)."
-        # Reject mismatched core language titles (e.g. C#.Net, Dot Net, PHP/Laravel, WordPress, SAP ABAP) unless user actually targets them
-        if any(st in t_low for st in ("c#.net", ".net", "dot net", "dotnet", "acumatica", "sap abap", "salesforce", "ios developer", "android developer", "php", "laravel", "wordpress", "flutter", "shopify")) and not any(k in roles_low for k in ("c#", ".net", "dot net", "dotnet", "sap", "salesforce", "ios", "android", "php", "laravel", "flutter")):
+        # Reject mismatched core language titles (e.g. C#.Net, Dot Net, PHP/Laravel, WordPress, SAP ABAP) only when explicit target roles exist
+        if roles_low and any(st in t_low for st in ("c#.net", ".net", "dot net", "dotnet", "acumatica", "sap abap", "salesforce", "ios developer", "android developer", "php", "laravel", "wordpress", "flutter", "shopify")) and not any(k in roles_low for k in ("c#", ".net", "dot net", "dotnet", "sap", "salesforce", "ios", "android", "php", "laravel", "flutter")):
             return False, f"Unrelated technology stack in title ({title})."
     return True, ""
 
@@ -1696,11 +1696,11 @@ async def _gather_primary_india_boards(
     search_loc = loc.strip() or "India"
     q_ats = (ats_query or query).strip()
     tasks = [
-        _run_bounded_source("LinkedIn Jobs", _fetch_linkedin_guest(query, search_loc, limit=per_board, fresher_filter=fresher_filter), timeout_s=18.0),
-        _run_bounded_source("Internshala", _fetch_internshala_public(query, search_loc, limit=min(25, per_board)), timeout_s=10.0),
-        _run_bounded_source("Greenhouse Career Pages", _fetch_greenhouse_boards(q_ats, search_loc, limit=min(60, per_board + 15)), timeout_s=22.0),
-        _run_bounded_source("Lever Career Pages", _fetch_lever_boards(q_ats, search_loc, limit=min(50, per_board + 10)), timeout_s=18.0),
-        _run_bounded_source("Ashby Career Pages", _fetch_ashby_boards(q_ats, search_loc, limit=min(50, per_board + 10)), timeout_s=18.0),
+        _run_bounded_source("LinkedIn Jobs", _fetch_linkedin_guest(query, search_loc, limit=per_board, fresher_filter=fresher_filter), timeout_s=14.0),
+        _run_bounded_source("Internshala", _fetch_internshala_public(query, search_loc, limit=min(25, per_board)), timeout_s=9.0),
+        _run_bounded_source("Greenhouse Career Pages", _fetch_greenhouse_boards(q_ats, search_loc, limit=min(60, per_board + 15)), timeout_s=16.0),
+        _run_bounded_source("Lever Career Pages", _fetch_lever_boards(q_ats, search_loc, limit=min(50, per_board + 10)), timeout_s=14.0),
+        _run_bounded_source("Ashby Career Pages", _fetch_ashby_boards(q_ats, search_loc, limit=min(50, per_board + 10)), timeout_s=14.0),
     ]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     per_source_lists: List[List[Dict[str, Any]]] = []
@@ -1762,19 +1762,24 @@ async def run_job_hunter(
     employment_types: Optional[List[str]] = None,
     industries: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
+    async def _run_db(fn, *args, **kwargs):
+        if db.active_mode == "supabase":
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        return fn(*args, **kwargs)
+
     target_limit = max(1, min(60, int(limit or 20)))
-    account_prefs_row = db.select_one("job_preferences", user_id=user_id) or {}
-    profile = db.select_one("profiles", id=user_id) or {}
-    conv = db.get_conversation(user_id, conversation_id) if conversation_id else None
+    account_prefs_row = await _run_db(db.select_one, "job_preferences", user_id=user_id) or {}
+    profile = await _run_db(db.select_one, "profiles", id=user_id) or {}
+    conv = await _run_db(db.get_conversation, user_id, conversation_id) if conversation_id else None
     prefs = merge_effective_preferences(account_prefs_row, (conv or {}).get("preferences"))
 
     # Resolve the active resume for this conversation (or user's latest original resume)
     active_resume: Optional[Dict[str, Any]] = None
     conv_rid = (conv or {}).get("resume_id") or ((conv or {}).get("workflow_state") or {}).get("resume_id")
     if conv_rid:
-        active_resume = db.select_one("resumes", id=conv_rid, user_id=user_id)
+        active_resume = await _run_db(db.select_one, "resumes", id=conv_rid, user_id=user_id)
     if not active_resume:
-        all_resumes = db.select_all("resumes", user_id=user_id, order_by="created_at")
+        all_resumes = await _run_db(db.select_all, "resumes", user_id=user_id, order_by="created_at")
         originals = [r for r in all_resumes if r.get("is_original")]
         active_resume = originals[0] if originals else (all_resumes[0] if all_resumes else None)
     resume_sd = (active_resume or {}).get("structured_data") or {}
@@ -1878,7 +1883,7 @@ async def run_job_hunter(
         (work_mode.lower() == "remote" and not has_non_remote_locs)
         or (pref_work_modes == ["remote"] and not has_non_remote_locs)
         or (eff_work_mode == "remote" and not pref_work_modes and not has_non_remote_locs)
-        or (wants_remote_included and not has_non_remote_locs and not eff_work_modes)
+        or (wants_remote_included and not has_non_remote_locs and not pref_work_modes)
     )
     eff_exp_low = eff_exp.lower()
     wants_mid_2_3 = any(k in eff_exp_low for k in ("2–3", "2-3", "3–5", "3-5", "mid", "senior", "5+", "4+", "3+", "lead", "experienced"))
@@ -1919,20 +1924,34 @@ async def run_job_hunter(
         _check_respectful_platform("Cutshort", f"https://cutshort.io/jobs/{naukri_slug}-jobs"),
     ]
 
-    search_deadline = time.monotonic() + (42.0 if target_limit >= 30 else 30.0)
+    search_deadline = time.monotonic() + (34.0 if target_limit >= 30 else 26.0)
 
     async def _step1_boards() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         # When user selects multiple Indian cities, search India broadly in Step 1 so all selected cities are covered
         use_all_india = (len(raw_cities) > 1) or (search_city == "India") or wants_remote_included
         step1_loc = "India" if use_all_india else search_city
-        return await _gather_primary_india_boards(
-            query,
-            step1_loc if wants_india else eff_location,
-            target_limit + 15,
-            include_internships=wants_fresher,
-            fresher_filter=wants_fresher,
-            ats_query=ats_query,
-        )
+        step1_timeout = 20.0 if target_limit >= 30 else 18.0
+        try:
+            return await asyncio.wait_for(
+                _gather_primary_india_boards(
+                    query,
+                    step1_loc if wants_india else eff_location,
+                    target_limit + 15,
+                    include_internships=wants_fresher,
+                    fresher_filter=wants_fresher,
+                    ats_query=ats_query,
+                ),
+                timeout=step1_timeout,
+            )
+        except asyncio.TimeoutError:
+            return [], [
+                _with_honest_status({
+                    "source": "Primary India Boards",
+                    "status": "unavailable",
+                    "message": f"Primary boards timed out after {int(step1_timeout)}s; continuing with fallback sources.",
+                    "count": 0,
+                })
+            ]
 
     # Step 1: Primary Indian + India-active ATS sources across user roles
     (raw_jobs, source_statuses), check_statuses = await asyncio.gather(
@@ -1949,10 +1968,17 @@ async def run_job_hunter(
             reg = classify_india_eligibility(it.get("location", ""), it.get("title", ""), it.get("description", ""), it.get("source", ""))
             if wants_india and reg["is_international_only"]:
                 continue
-            r_ok, _ = check_role_eligibility(it.get("title", ""), it.get("description", ""), roles_pool)
+            it_loc = it.get("location") or eff_location or ""
+            it_desc = it.get("description", "")
+            it_wm = (it.get("work_mode") or _infer_work_mode(it_desc, it_loc)).lower().replace("-", "").replace(" ", "")
+            if wants_remote_explicit and it_wm != "remote" and "remote" not in it_loc.lower():
+                continue
+            if posted_within_days and not _is_within_days(it.get("posted_date", ""), posted_within_days):
+                continue
+            r_ok, _ = check_role_eligibility(it.get("title", ""), it_desc, roles_pool)
             if not r_ok:
                 continue
-            elig_chk = analyze_experience_eligibility(it.get("title", ""), it.get("description", ""), it.get("experience_required", ""))
+            elig_chk = analyze_experience_eligibility(it.get("title", ""), it_desc, it.get("experience_required", ""))
             if wants_fresher and (elig_chk["eligibility_code"] in ("EXPERIENCE_MANDATORY", "NOT_ELIGIBLE") or (elig_chk["min_years_required"] >= 2.5 and not elig_chk["freshers_eligible"])):
                 continue
             if wants_1_2 and (elig_chk["min_years_required"] >= 3.5 and not elig_chk["freshers_eligible"]):
@@ -2044,7 +2070,7 @@ async def run_job_hunter(
             pass
 
     # Build strict conversation-level deduplication sets so prior results NEVER repeat in this chat
-    all_user_jobs = db.select_all("jobs", user_id=user_id)
+    all_user_jobs = await _run_db(db.select_all, "jobs", user_id=user_id)
     user_jobs_by_id = {j["id"]: j for j in all_user_jobs}
     existing_by_ext = {j["external_id"]: j for j in all_user_jobs if j.get("external_id")}
     conv_job_ids = set(((conv or {}).get("workflow_state") or {}).get("job_ids") or [])
@@ -2065,7 +2091,7 @@ async def run_job_hunter(
     now_iso = utc_now()
 
     # Load existing HR Radar posts & contacts for bidirectional Job <-> HR linking
-    hr_rows = [r for r in db.select_all("saved_searches", user_id=user_id) if r.get("query") == "__HR_RADAR__"]
+    hr_rows = [r for r in await _run_db(db.select_all, "saved_searches", user_id=user_id) if r.get("query") == "__HR_RADAR__"]
     hr_by_company: Dict[str, Dict[str, Any]] = {}
     for hr in hr_rows:
         hf = hr.get("filters") or {}
@@ -2075,7 +2101,7 @@ async def run_job_hunter(
         if hc and hc not in ("see author profile", "unknown company", "see hiring thread", ""):
             hr_by_company.setdefault(hc, {"id": hr["id"], **hf})
 
-    existing_contacts = db.select_all("referral_contacts", user_id=user_id)
+    existing_contacts = await _run_db(db.select_all, "referral_contacts", user_id=user_id)
     existing_contact_keys = {
         ((c.get("company") or "").lower(), (c.get("name") or "").lower(), (c.get("linkedin_url") or "").lower())
         for c in existing_contacts
@@ -2416,9 +2442,9 @@ async def run_job_hunter(
         saved_jobs = persisted_seq
 
     if conversation_id and saved_jobs:
-        db.append_conv_state_ids(user_id, conversation_id, "job_ids", [j["id"] for j in saved_jobs])
+        await _run_db(db.append_conv_state_ids, user_id, conversation_id, "job_ids", [j["id"] for j in saved_jobs])
     if conversation_id and saved_recruiter_ids:
-        db.append_conv_state_ids(user_id, conversation_id, "contact_ids", saved_recruiter_ids)
+        await _run_db(db.append_conv_state_ids, user_id, conversation_id, "contact_ids", saved_recruiter_ids)
 
     # Enrich source transparency metrics (discovered vs retained vs rejected_by_location vs rejected_by_role vs access_restrictions)
     for st in source_statuses:
@@ -2463,7 +2489,8 @@ async def run_job_hunter(
             dedup_statuses.append(st)
     source_statuses = dedup_statuses
 
-    db.upsert(
+    await _run_db(
+        db.upsert,
         "saved_searches",
         {
             "user_id": user_id,

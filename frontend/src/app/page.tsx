@@ -238,7 +238,7 @@ export default function IndependentProjectChatWorkspace() {
   const [hrPostUrlInput, setHrPostUrlInput] = useState("");
   const [showManualHrPaste, setShowManualHrPaste] = useState(false);
   const [hrFilter, setHrFilter] = useState<"all" | "hiring" | "fresher" | "networking" | "referral" | "high" | "24h" | "3d" | "7d" | "dev_hiring">("all");
-  const [freshFilter, setFreshFilter] = useState<"all" | "24h" | "3d" | "7d" | "fresher" | "0_2yr" | "hybrid" | "high_match" | "applied" | "skipped">("all");
+  const [freshFilter, setFreshFilter] = useState<"all" | "unfiltered" | "24h" | "3d" | "7d" | "fresher" | "0_2yr" | "hybrid" | "high_match" | "applied" | "skipped">("all");
   const [jobSort, setJobSort] = useState<"relevance" | "freshness" | "eligibility">("relevance");
   const [replyInputs, setReplyInputs] = useState<Record<string, string>>({});
   const [replyAnalysisMap, setReplyAnalysisMap] = useState<Record<string, any>>({});
@@ -401,7 +401,7 @@ export default function IndependentProjectChatWorkspace() {
     });
   }, []);
 
-  const loadConversation = useCallback(async (targetId?: string, silent = false) => {
+  const loadConversation = useCallback(async (targetId?: string, silent = false): Promise<any | null> => {
     const seq = ++requestSeqRef.current;
     abortCtrlRef.current?.abort();
     const ctrl = new AbortController();
@@ -413,20 +413,18 @@ export default function IndependentProjectChatWorkspace() {
       setRestoreDismissed(false);
       setRestoreError("");
       setConvId("");
-      return;
+      return null;
     }
 
     const cached = convCacheRef.current.get(idToLoad);
-    if (cached && !silent) {
-      // Restore cached conversation instantaneously without showing a loading banner
+    const usedCache = Boolean(cached && !silent);
+    if (usedCache) {
+      // Stale-while-revalidate: render cached snapshot immediately while refreshing fresh server state in background
       setConvId(idToLoad);
       applySnapshot(cached);
       setRestoringHistory(false);
       setRestoreError("");
-      return;
-    }
-
-    if (!silent) {
+    } else if (!silent) {
       setRestoringHistory(true);
       setRestoreDismissed(false);
       setRestoreError("");
@@ -440,21 +438,24 @@ export default function IndependentProjectChatWorkspace() {
         timeoutMs: 35000,
         retries: 1,
       });
-      if (seq !== requestSeqRef.current) return;
+      if (seq !== requestSeqRef.current) return null;
       applySnapshot(snap);
+      return snap;
     } catch (err: any) {
-      if (err?.name === "AbortError" || seq !== requestSeqRef.current) return;
+      if (err?.name === "AbortError" || seq !== requestSeqRef.current) return null;
       if ((err.message || "").includes("404") || (err.message || "").includes("not found")) {
         if (typeof window !== "undefined") localStorage.removeItem(ACTIVE_CONV_KEY);
+        convCacheRef.current.delete(idToLoad);
         setConvId("");
         resetEmptyState();
       } else {
         const msg = err.message || "Could not restore previous conversation.";
-        if (!silent) {
+        if (!silent && !usedCache) {
           setRestoreError(msg);
           setRestoreDismissed(false);
         }
       }
+      return usedCache ? cached : null;
     } finally {
       if (seq === requestSeqRef.current) {
         setRestoringHistory(false);
@@ -488,6 +489,46 @@ export default function IndependentProjectChatWorkspace() {
     });
     return unsub;
   }, []);
+
+  // Bounded automatic polling when an interrupted/reloaded conversation still has a running search_run
+  useEffect(() => {
+    if (!convId || sending || searchRun?.status !== "running") return;
+    let cancelled = false;
+    let attempts = 0;
+    const MAX_POLLS = 28;
+    const timer = setInterval(async () => {
+      if (cancelled) return;
+      attempts += 1;
+      if (attempts > MAX_POLLS) {
+        clearInterval(timer);
+        return;
+      }
+      try {
+        const res = await apiFetch(`/api/conversations/${convId}/search-run`, { timeoutMs: 8000, retries: 0 });
+        if (cancelled || !res?.search_run) return;
+        const nextRun = res.search_run;
+        setSearchRun(nextRun);
+        if (nextRun.status && nextRun.status !== "running") {
+          clearInterval(timer);
+          const refreshed = await loadConversation(convId, true);
+          notifyWorkflowRefresh();
+          if (nextRun.status === "completed" && (nextRun.results_count ?? 0) > 0 && (refreshed?.jobs?.length ?? 0) > 0) {
+            setTab("jobs");
+          } else if (nextRun.status === "failed") {
+            setLastFailedCmd(nextRun.command || "Find 20 jobs");
+            setError(nextRun.error || "Previous job search failed. Click Retry to run again.");
+            setTab("chat");
+          }
+        }
+      } catch {
+        // Preserve conversation ID, searchRun state, messages, and partial results on transient poll hiccups
+      }
+    }, 3200);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [convId, sending, searchRun?.run_id, searchRun?.status, loadConversation]);
 
   useEffect(() => {
     loadConversation();
@@ -993,25 +1034,28 @@ export default function IndependentProjectChatWorkspace() {
         }),
       });
       if (ctrl.signal.aborted) return;
-      await loadConversation(activeCid, true);
+      const refreshedSnap = await loadConversation(activeCid, true);
       notifyWorkflowRefresh();
-      if (res?.action_data?.error) {
+      const searchFailed = Boolean(res?.action_data?.error) || res?.action_data?.search_run?.status === "failed";
+      if (searchFailed) {
         setLastFailedCmd(text);
-        setError(res.action_data.error);
+        setError(res?.action_data?.error || res?.action_data?.search_run?.error || "Search failed. Please retry.");
+        setTab("chat");
       }
       if (res?.action_data?.search_run) {
         setSearchRun(res.action_data.search_run);
       }
       if (res?.action_data?.intent === "find_jobs" || res?.action_data?.intent === "filter_jobs") {
         const foundCount = Number(res?.action_data?.jobs_count ?? 0);
-        const isZero = Boolean(res?.action_data?.zero_results) || foundCount === 0;
+        const persistedCount = Number(refreshedSnap?.jobs?.length ?? res?.action_data?.jobs?.length ?? 0);
+        const isZero = Boolean(res?.action_data?.zero_results) || foundCount === 0 || persistedCount === 0;
         setLastSearchMeta({
           requestedLimit: Number(res?.action_data?.summary_card?.requested_limit || res?.action_data?.batch_summary?.requested_limit || 20),
           excludedCount: Number(res?.action_data?.excluded_jobs?.length || res?.action_data?.batch_summary?.excluded_count || 0),
           zeroResults: isZero,
         });
-        // Priority 7: automatically switch to Jobs after a successful discovery search
-        if (!isZero && foundCount > 0) {
+        // Automatically switch to Jobs ONLY after successful result persistence (stay in Chat on error or 0 results)
+        if (!searchFailed && !isZero && foundCount > 0 && persistedCount > 0) {
           setTab("jobs");
           if (typeof window !== "undefined") {
             window.dispatchEvent(new CustomEvent("cp:tab-selected", { detail: { tab: "jobs" } }));
@@ -1028,8 +1072,15 @@ export default function IndependentProjectChatWorkspace() {
         return;
       }
       const errMsg = err?.message || "Request failed.";
+      if (!override && text) {
+        setCommand(text);
+      }
       setLastFailedCmd(text);
       setError(errMsg);
+      setTab("chat");
+      if (convId) {
+        loadConversation(convId, true).catch(() => {});
+      }
       if (errMsg.toLowerCase().includes("cannot connect") || errMsg.toLowerCase().includes("timed out")) {
         initializeBackendConnection({ reconnecting: true, force: true }).catch(() => {});
       }
@@ -1384,7 +1435,9 @@ export default function IndependentProjectChatWorkspace() {
       const isIneligible = Boolean(mb.mandatory_eligibility_failed) || eligCode === "EXPERIENCE_MANDATORY" || eligCode === "NOT_ELIGIBLE";
       const st = (j.application_status || "").toLowerCase();
 
-      if (freshFilter === "skipped") {
+      if (freshFilter === "unfiltered") {
+        // Show every persisted job in this conversation regardless of <40% score or eligibility gates
+      } else if (freshFilter === "skipped") {
         if (!isIneligible && !["rejected", "skipped", "expired"].includes(st) && (j.match_score ?? 0) >= 40) return false;
       } else if (freshFilter === "applied") {
         if (st !== "applied") return false;
@@ -1399,7 +1452,7 @@ export default function IndependentProjectChatWorkspace() {
       if (freshFilter === "fresher" && !elig.freshers_eligible && !elig.zero_to_one_eligible) return false;
       if (freshFilter === "0_2yr" && !elig.zero_to_two_eligible) return false;
       if (freshFilter === "hybrid" && !`${j.work_mode || ""} ${j.location || ""}`.toLowerCase().includes("hybrid")) return false;
-      if (freshFilter === "high_match" && (j.match_score ?? 0) < 75) return false;
+      if (freshFilter === "high_match" && (j.match_score ?? 0) < 70) return false;
 
       if (jobSearchText.trim()) {
         const k = jobSearchText.toLowerCase();
@@ -2581,7 +2634,8 @@ export default function IndependentProjectChatWorkspace() {
                 <Filter className="w-3.5 h-3.5 text-[#E8D27D]" />
                 {(
                   [
-                    ["all", "All Relevant"],
+                    ["all", "All Relevant (40%+)"],
+                    ["unfiltered", "All Results"],
                     ["high_match", "Strong+ (70%+)"],
                     ["fresher", "Fresher"],
                     ["7d", "Last 7d"],
@@ -2706,7 +2760,57 @@ export default function IndependentProjectChatWorkspace() {
               </div>
             )}
 
-            {jobs.length === 0 && !sending ? (
+            {jobs.length > 0 && filteredJobs.length === 0 && !sending ? (
+              <div className="rounded-xl border border-[#E8D27D]/30 bg-[#141414] p-6 space-y-3 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-semibold text-[#F5F5F5]">
+                      All {jobs.length} saved job(s) are currently hidden by active filters
+                    </h3>
+                    <p className="text-[#A1A1AA]">
+                      Active filter:{" "}
+                      <strong className="text-[#E8D27D]">
+                        {freshFilter === "all"
+                          ? "All Relevant (hides <40% match score or ineligible roles)"
+                          : freshFilter === "high_match"
+                          ? "Strong+ (70%+ match score)"
+                          : freshFilter === "fresher"
+                          ? "Fresher eligible only"
+                          : freshFilter === "7d"
+                          ? "Posted in Last 7 days"
+                          : freshFilter === "applied"
+                          ? "Applied only"
+                          : freshFilter === "skipped"
+                          ? "Low / Skipped only"
+                          : "Custom filter"}
+                        {jobFilter === "remote" ? " + Remote only" : ""}
+                        {jobSearchText.trim() ? ` + Keyword "${jobSearchText.trim()}"` : ""}
+                      </strong>
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <PrimaryButton
+                      onClick={() => {
+                        setFreshFilter("unfiltered");
+                        setJobFilter("all");
+                        setJobSearchText("");
+                      }}
+                    >
+                      Show All Results ({jobs.length})
+                    </PrimaryButton>
+                    <SecondaryButton
+                      onClick={() => {
+                        setFreshFilter("all");
+                        setJobFilter("all");
+                        setJobSearchText("");
+                      }}
+                    >
+                      Reset Filters
+                    </SecondaryButton>
+                  </div>
+                </div>
+              </div>
+            ) : jobs.length === 0 && !sending ? (
               sourceStatuses.length > 0 ? (
                 <div className="rounded-xl border border-[#492727] bg-[#191212] p-6 space-y-3 text-xs">
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -3860,13 +3964,13 @@ export default function IndependentProjectChatWorkspace() {
                 </div>
                 <div className="flex gap-2">
                   <SecondaryButton
-                    onClick={() => downloadProtectedFile(`/api/resumes/${activeApplyJob.cust.id}/download?format=pdf`, `${activeApplyJob.cust.title}.pdf`)}
+                    onClick={() => downloadProtectedFile(`/api/resumes/${activeApplyJob.cust.id}/download?fmt=pdf`, `${activeApplyJob.cust.title}.pdf`)}
                     className="!py-1 !px-2.5"
                   >
                     <Download className="w-3 h-3" /> PDF
                   </SecondaryButton>
                   <SecondaryButton
-                    onClick={() => downloadProtectedFile(`/api/resumes/${activeApplyJob.cust.id}/download?format=docx`, `${activeApplyJob.cust.title}.docx`)}
+                    onClick={() => downloadProtectedFile(`/api/resumes/${activeApplyJob.cust.id}/download?fmt=docx`, `${activeApplyJob.cust.title}.docx`)}
                     className="!py-1 !px-2.5"
                   >
                     <Download className="w-3 h-3" /> DOCX

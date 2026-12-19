@@ -30,9 +30,7 @@ import {
   ensureFreshAuthSession,
   getStoredUser,
   getToken,
-  setAuthSession,
 } from "@/lib/api";
-import { getSupabaseBrowserClient } from "@/lib/supabaseClient";
 import {
   BackendConnectionSnapshot,
   getConnectionSnapshot,
@@ -154,33 +152,19 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     };
     window.addEventListener("focus", onFocus);
 
-    const sb = getSupabaseBrowserClient();
-    const { data: sub } = sb
-      ? sb.auth.onAuthStateChange((event, session) => {
-          if (event === "TOKEN_REFRESHED" && session?.access_token) {
-            const u = session.user;
-            const prev = getStoredUser();
-            setAuthSession(
-              session.access_token,
-              {
-                id: u?.id || prev?.id || "",
-                email: u?.email || prev?.email || "",
-                full_name: (u?.user_metadata as any)?.full_name || prev?.full_name || "",
-              },
-              {
-                refresh_token: session.refresh_token,
-                expires_in: session.expires_in,
-                expires_at: session.expires_at,
-              }
-            );
-          }
-        })
-      : { data: { subscription: null } };
+    const onStorageSync = (e: StorageEvent) => {
+      if (e.key === "cp_token" && !e.newValue) {
+        router.replace("/login");
+      } else if (e.key === "cp_user") {
+        setUser(getStoredUser());
+      }
+    };
+    window.addEventListener("storage", onStorageSync);
 
     return () => {
       clearInterval(keepalive);
       window.removeEventListener("focus", onFocus);
-      sub?.subscription?.unsubscribe();
+      window.removeEventListener("storage", onStorageSync);
     };
   }, [isPublicAuthRoute, router, loadConversations]);
 

@@ -192,13 +192,6 @@ export function setAuthSession(
     localStorage.setItem("cp_token_expires_at", String(expAt));
   }
 
-  // Sync into Supabase SDK when configured so automatic token refresh stays aligned
-  if (meta?.refresh_token) {
-    const sb = getSupabaseBrowserClient();
-    if (sb) {
-      sb.auth.setSession({ access_token: token, refresh_token: meta.refresh_token }).catch(() => {});
-    }
-  }
   window.dispatchEvent(new Event("cp:auth-changed"));
 }
 
@@ -257,60 +250,62 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 let inFlightRefresh: Promise<"refreshed" | "invalid" | "transient_error"> | null = null;
+const REFRESH_LOCK_KEY = "cp_refresh_lock";
 
 /**
- * Deduplicates refresh calls so Supabase refresh token rotation is never
- * broken by parallel requests or tabs. Preserves session during transient
- * backend or network disconnects.
+ * Single-owner, cross-tab coordinated token refresh via /api/auth/refresh.
+ * Prevents parallel requests or multiple tabs from racing single-use Supabase
+ * refresh tokens, and preserves session on temporary Render/network outages.
  */
-export async function refreshAuthSession(): Promise<"refreshed" | "invalid" | "transient_error"> {
+export async function refreshAuthSession(failedAccessToken?: string): Promise<"refreshed" | "invalid" | "transient_error"> {
   if (typeof window === "undefined") return "invalid";
   if (inFlightRefresh) return inFlightRefresh;
 
   inFlightRefresh = (async () => {
+    const lockNonce = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let lockAcquired = false;
     try {
-      // 1. Prefer official Supabase JS SDK session refresh if configured
-      const sb = getSupabaseBrowserClient();
-      if (sb) {
+      // Wait briefly if another browser tab holds an active refresh lock
+      for (let w = 0; w < 6; w++) {
+        const rawLock = localStorage.getItem(REFRESH_LOCK_KEY);
+        if (!rawLock) break;
         try {
-          const { data, error } = await sb.auth.refreshSession();
-          if (data?.session?.access_token) {
-            const u = data.session.user;
-            const existingUser = getStoredUser();
-            setAuthSession(
-              data.session.access_token,
-              {
-                id: u?.id || existingUser?.id || "",
-                email: u?.email || existingUser?.email || "",
-                full_name: (u?.user_metadata as any)?.full_name || existingUser?.full_name || "",
-              },
-              {
-                refresh_token: data.session.refresh_token,
-                expires_in: data.session.expires_in,
-                expires_at: data.session.expires_at,
-              }
-            );
-            return "refreshed";
-          }
-          if (error && /invalid|expired|revoked/i.test(error.message || "")) {
-            // Fall through to verify cp_refresh_token via backend if present
+          const parsed = JSON.parse(rawLock);
+          if (!parsed?.ts || Date.now() - Number(parsed.ts) > 12000) {
+            localStorage.removeItem(REFRESH_LOCK_KEY);
+            break;
           }
         } catch {
-          // fall back to backend refresh endpoint
+          localStorage.removeItem(REFRESH_LOCK_KEY);
+          break;
         }
+        await sleep(350);
       }
 
-      // 2. Refresh via FastAPI /api/auth/refresh
+      const currentToken = getToken();
+      if (failedAccessToken && currentToken && currentToken !== failedAccessToken) {
+        return "refreshed";
+      }
+
       const rt = getRefreshToken();
       if (!rt) {
         return "invalid";
       }
 
+      const currentExp = getTokenExpiresAt();
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!failedAccessToken && currentExp && currentExp - nowSec > 95 && currentToken) {
+        return "refreshed";
+      }
+
       const base = getActiveApiBase();
       if (!base) return "transient_error";
 
+      localStorage.setItem(REFRESH_LOCK_KEY, JSON.stringify({ ts: Date.now(), nonce: lockNonce }));
+      lockAcquired = true;
+
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 14000);
+      const timer = setTimeout(() => ctrl.abort(), 25000);
       try {
         const res = await fetch(`${base}/api/auth/refresh`, {
           method: "POST",
@@ -320,7 +315,7 @@ export async function refreshAuthSession(): Promise<"refreshed" | "invalid" | "t
         });
         clearTimeout(timer);
 
-        if (res.status >= 500) {
+        if (res.status >= 500 || res.status === 429) {
           return "transient_error";
         }
         if (res.status === 401 || res.status === 403 || res.status === 400) {
@@ -342,6 +337,16 @@ export async function refreshAuthSession(): Promise<"refreshed" | "invalid" | "t
         return "transient_error";
       }
     } finally {
+      if (lockAcquired) {
+        try {
+          const curLock = localStorage.getItem(REFRESH_LOCK_KEY);
+          if (!curLock || curLock.includes(lockNonce)) {
+            localStorage.removeItem(REFRESH_LOCK_KEY);
+          }
+        } catch {
+          // ignore storage cleanup errors
+        }
+      }
       inFlightRefresh = null;
     }
   })();
@@ -490,7 +495,7 @@ export async function apiFetch<T = any>(
       // Never auto-logout on login/register/refresh/verify endpoints, and attempt refresh first on normal API calls
       if (allowRefreshRetry && !isAuthEndpoint && !refreshedOnce) {
         refreshedOnce = true;
-        const outcome = await refreshAuthSession();
+        const outcome = await refreshAuthSession(token || undefined);
         if (outcome === "refreshed") {
           return executeAttempt(false);
         }

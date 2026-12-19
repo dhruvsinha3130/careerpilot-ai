@@ -275,3 +275,151 @@ def test_match_categories_decoupled_from_freshness_and_hr_company_signals():
     assert signals[0]["company"] == "Razorpay"
     assert signals[0]["source_name"] == "Verified Active Hiring"
     assert "boards.greenhouse.io/razorpay/jobs/1" in signals[0]["post_url"]
+
+
+def test_phase1_command_parsing_latest_more_and_exclude_companies():
+    p_latest = _heuristic_parse_command("Find the latest 50 fresher jobs")
+    assert p_latest["intent"] == "find_jobs"
+    assert p_latest["params"]["count"] == 50
+    assert p_latest["params"]["experience_level"] == "fresher"
+    assert p_latest["params"]["posted_within_days"] is None
+    assert p_latest["params"]["role"] == ""
+
+    p_more_da = _heuristic_parse_command("Find 20 more Data Analyst jobs in Pune")
+    assert p_more_da["intent"] == "find_jobs"
+    assert p_more_da["params"]["count"] == 20
+    assert p_more_da["params"]["role"] == "Data Analyst"
+    assert p_more_da["params"]["location"] == "Pune"
+    assert p_more_da["params"]["posted_within_days"] is None
+
+    p_excl_plain = _heuristic_parse_command("Exclude companies already shown and find 20 more jobs")
+    assert p_excl_plain["intent"] == "find_jobs"
+    assert p_excl_plain["params"]["exclude_shown_companies"] is True
+    assert p_excl_plain["params"]["role"] == ""
+
+    p_excl_rich = _heuristic_parse_command(
+        "Exclude companies already shown and find 20 more Python Developer jobs in Bangalore, Remote India. "
+        "Work mode: Remote, Hybrid; target industries: Finance & FinTech"
+    )
+    assert p_excl_rich["intent"] == "find_jobs"
+    assert p_excl_rich["params"]["exclude_shown_companies"] is True
+    assert p_excl_rich["params"]["role"] == "Python Developer"
+    assert "Bangalore" in p_excl_rich["params"]["location"]
+    assert p_excl_rich["params"]["work_mode"] == ""
+    assert p_excl_rich["params"]["work_modes"] == ["remote", "hybrid"]
+    assert "Finance & FinTech" in p_excl_rich["params"]["industries"]
+
+    p_7d = _heuristic_parse_command("Find jobs posted in the last 7 days")
+    assert p_7d["intent"] == "find_jobs"
+    assert p_7d["params"]["posted_within_days"] == 7
+    assert p_7d["params"]["location"] == ""
+
+    p_24h = _heuristic_parse_command("Find Data Analyst jobs posted in last 24 hours in Pune")
+    assert p_24h["intent"] == "find_jobs"
+    assert p_24h["params"]["posted_within_days"] == 1
+    assert p_24h["params"]["role"] == "Data Analyst"
+    assert p_24h["params"]["location"] == "Pune"
+
+
+def test_phase1_non_python_roles_when_target_roles_empty():
+    profile_da = {
+        "skills": ["SQL", "Tableau", "Power BI", "Pandas"],
+        "projects": [{"name": "Retail Sales Dashboard", "tech_stack": ["SQL", "Power BI"], "description": "Built KPI dashboard"}],
+        "education": [{"degree": "B.Sc Statistics"}],
+        "experience": [],
+    }
+    prefs_empty = {
+        "target_roles": [],
+        "preferred_locations": ["Pune", "India"],
+        "experience_level": "entry",
+    }
+    da_job = {
+        "title": "Junior Data Analyst",
+        "company": "FinServe Pune",
+        "location": "Pune, India",
+        "work_mode": "Onsite",
+        "posted_date": "2026-12-18",
+        "source": "Greenhouse Career Page",
+        "application_url": "https://boards.greenhouse.io/finserve/jobs/1",
+        "required_skills": ["SQL", "Power BI", "Tableau"],
+        "description": "Entry level Data Analyst role in Pune using SQL, Power BI, and Tableau for KPI reporting.",
+    }
+    scored_da = jm.deterministic_match(da_job, profile_da, prefs_empty)
+    assert scored_da["match_breakdown"]["role_mismatch_failed"] is False
+    assert scored_da["match_score"] >= 55
+
+    profile_android = {
+        "skills": ["Kotlin", "Android", "Jetpack Compose", "REST API"],
+        "projects": [{"name": "Campus Companion App", "tech_stack": ["Kotlin", "Android"], "description": "Published Android app"}],
+        "education": [{"degree": "B.Tech IT"}],
+        "experience": [],
+    }
+    android_job = {
+        "title": "Junior Android Developer",
+        "company": "AppCraft India",
+        "location": "Bengaluru, India",
+        "work_mode": "Hybrid",
+        "posted_date": "2026-12-18",
+        "source": "Ashby Career Page",
+        "application_url": "https://jobs.ashbyhq.com/appcraft/2",
+        "required_skills": ["Kotlin", "Android"],
+        "description": "Fresher Android Developer building Jetpack Compose mobile apps with Kotlin.",
+    }
+    scored_android = jm.deterministic_match(android_job, profile_android, prefs_empty)
+    assert scored_android["match_breakdown"]["role_mismatch_failed"] is False
+    assert scored_android["match_score"] >= 55
+
+    # Purely non-technical roles must still be filtered when target_roles is empty
+    sales_job = {
+        "title": "Inside Sales Executive",
+        "company": "BizCorp",
+        "location": "Pune, India",
+        "description": "Outbound B2B cold calling and lead generation.",
+    }
+    scored_sales = jm.deterministic_match(sales_job, profile_da, prefs_empty)
+    assert scored_sales["match_breakdown"]["role_mismatch_failed"] is True
+    assert scored_sales["match_score"] <= 22
+
+
+def test_phase1_step1_timeout_is_bounded_and_falls_back_cleanly():
+    from unittest.mock import AsyncMock
+
+    real_wait_for = asyncio.wait_for
+
+    async def _hanging_boards(*_a, **_kw):
+        await asyncio.sleep(5.0)
+        return [], []
+
+    async def _fast_wait_for(coro, timeout=None):
+        # Simulate short timeout on Step 1 without slowing test suite
+        return await real_wait_for(coro, timeout=0.05 if timeout and timeout >= 15 else timeout)
+
+    async def _fake_remote(*_a, **_kw):
+        return [
+            {
+                "title": "Junior Data Analyst",
+                "company": "RemoteGlobal",
+                "location": "Remote - India",
+                "work_mode": "Remote",
+                "posted_date": "2026-12-18",
+                "source": "Remotive",
+                "application_url": "https://remotive.com/jobs/123",
+                "description": "Remote India friendly Data Analyst opening in SQL.",
+                "employment_type": "Full-time",
+            }
+        ], [{"source": "Remotive", "status": "connected", "count": 1}]
+
+    with (
+        patch("app.agents.job_hunter.db.select_one", return_value=None),
+        patch("app.agents.job_hunter.db.select_all", return_value=[]),
+        patch("app.agents.job_hunter.db.get_conversation", return_value=None),
+        patch("app.agents.job_hunter.db.upsert", side_effect=lambda table, row, conflict_cols=None: {**row, "id": row.get("id") or "mock-id"}),
+        patch("app.agents.job_hunter._gather_primary_india_boards", side_effect=_hanging_boards),
+        patch("app.agents.job_hunter._gather_remote_india_fallback", side_effect=_fake_remote),
+        patch("app.agents.job_hunter._fetch_linkedin_guest", new=AsyncMock(return_value=([], {"source": "LinkedIn Jobs", "status": "no_results", "count": 0}))),
+        patch("app.agents.job_hunter._check_respectful_platform", new=AsyncMock(return_value={"source": "Naukri.com", "status": "protected", "count": 0})),
+        patch("app.agents.job_hunter.asyncio.wait_for", side_effect=_fast_wait_for),
+    ):
+        res = asyncio.run(jh.run_job_hunter(user_id="u-test", role="Data Analyst", location="Remote India", limit=10))
+    assert res["total_found"] == 1
+    assert any(st.get("source") == "Primary India Boards" for st in res["source_statuses"])

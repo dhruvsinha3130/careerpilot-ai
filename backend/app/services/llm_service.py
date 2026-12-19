@@ -32,6 +32,15 @@ class LLMService:
     GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
     _MODEL_CACHE: Dict[str, Tuple[float, str]] = {}
 
+    async def _aget_keys(self, user_id: str) -> Dict[str, str]:
+        s = await db.aget_user_settings_raw(user_id)
+        return {
+            "gemini_key": (s.get("gemini_api_key") or settings.GEMINI_API_KEY or "").strip(),
+            "gemini_model": (s.get("gemini_model") or "").strip(),
+            "groq_key": (s.get("groq_api_key") or settings.GROQ_API_KEY or "").strip(),
+            "groq_model": (s.get("groq_model") or "llama-3.3-70b-versatile").strip(),
+        }
+
     def _get_keys(self, user_id: str) -> Dict[str, str]:
         s = db.get_user_settings_raw(user_id)
         return {
@@ -117,7 +126,7 @@ class LLMService:
         json_mode: bool = False,
         temperature: float = 0.3,
     ) -> Dict[str, Any]:
-        keys = self._get_keys(user_id)
+        keys = await self._aget_keys(user_id)
         gemini_key = keys["gemini_key"]
         groq_key = keys["groq_key"]
 

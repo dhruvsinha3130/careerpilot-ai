@@ -334,8 +334,8 @@ def deterministic_match(
     india_elig = classify_india_eligibility(job.get("location", ""), title_raw, desc_raw, job.get("source", ""))
     loc_mismatch_fail = bool(wants_india and india_elig["is_international_only"])
 
-    target_roles = [r for r in (prefs.get("target_roles") or []) if r]
-    role_ok, role_reject_reason = check_role_eligibility(title_raw, desc_raw, target_roles or ["Python Developer", "Software Developer"])
+    target_roles = [str(r).strip() for r in (prefs.get("target_roles") or []) if str(r).strip()]
+    role_ok, role_reject_reason = check_role_eligibility(title_raw, desc_raw, target_roles or None)
     role_mismatch_fail = not role_ok
 
     elig = analyze_experience_eligibility(title_raw, desc_raw, job.get("experience_required", ""))
@@ -600,31 +600,42 @@ def deterministic_match(
     }
 
 
+async def _run_db(fn, *args, **kwargs):
+    if db.active_mode == "supabase":
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    return fn(*args, **kwargs)
+
+
 async def score_jobs_for_user(
     user_id: str,
     job_ids: List[str] = None,
     preferences_override: Dict[str, Any] = None,
     conversation_id: Optional[str] = None,
     resume_id: Optional[str] = None,
+    requested_roles: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    profile = dict(db.select_one("profiles", id=user_id) or {})
-    raw_account_prefs = db.select_one("job_preferences", user_id=user_id) or {}
+    profile = dict(await _run_db(db.select_one, "profiles", id=user_id) or {})
+    raw_account_prefs = await _run_db(db.select_one, "job_preferences", user_id=user_id) or {}
     prefs = unpack_preferences(preferences_override if preferences_override is not None else raw_account_prefs)
 
     # Resolve the exact uploaded resume for this conversation / user (never fabricate or silently use stale empty profile)
-    target_resume = db.select_one("resumes", id=resume_id, user_id=user_id) if resume_id else None
+    target_resume = await _run_db(db.select_one, "resumes", id=resume_id, user_id=user_id) if resume_id else None
     if not target_resume and conversation_id:
-        conv = db.get_conversation(user_id, conversation_id)
+        conv = await _run_db(db.get_conversation, user_id, conversation_id)
         if conv:
             if conv.get("preferences") and preferences_override is None:
                 prefs = merge_effective_preferences(raw_account_prefs, conv["preferences"])
             rid = conv.get("resume_id") or (conv.get("workflow_state") or {}).get("resume_id")
             if rid:
-                target_resume = db.select_one("resumes", id=rid, user_id=user_id)
+                target_resume = await _run_db(db.select_one, "resumes", id=rid, user_id=user_id)
     if not target_resume:
-        all_res = db.select_all("resumes", user_id=user_id, order_by="created_at")
+        all_res = await _run_db(db.select_all, "resumes", user_id=user_id, order_by="created_at")
         orig = [r for r in all_res if r.get("is_original")]
         target_resume = orig[0] if orig else (all_res[0] if all_res else None)
+
+    clean_requested_roles = [str(r).strip() for r in (requested_roles or []) if str(r).strip()]
+    if clean_requested_roles:
+        prefs = {**prefs, "target_roles": clean_requested_roles}
 
     sd = (target_resume or {}).get("structured_data") or {}
     has_parsed_resume = bool(
@@ -645,12 +656,12 @@ async def score_jobs_for_user(
             if sd.get(field):
                 profile[field] = sd[field]
 
-    weights = get_scoring_weights(user_id)
-    all_jobs = db.select_all("jobs", user_id=user_id)
+    weights = await _run_db(get_scoring_weights, user_id)
+    all_jobs = await _run_db(db.select_all, "jobs", user_id=user_id)
     if job_ids is not None:
         target_jobs = [j for j in all_jobs if j["id"] in job_ids]
     elif conversation_id:
-        conv = db.get_conversation(user_id, conversation_id)
+        conv = await _run_db(db.get_conversation, user_id, conversation_id)
         conv_jids = set(((conv or {}).get("workflow_state") or {}).get("job_ids") or [])
         target_jobs = [j for j in all_jobs if j["id"] in conv_jids]
     else:

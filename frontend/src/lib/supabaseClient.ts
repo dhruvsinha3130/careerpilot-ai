@@ -22,9 +22,10 @@ export function getSupabaseBrowserClient(): SupabaseClient | null {
   if (!browserClient) {
     browserClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
       auth: {
-        autoRefreshToken: true,
-        persistSession: true,
-        detectSessionInUrl: true,
+        // Keep FastAPI + cp_token as the single authoritative refresh owner to avoid competing single-use token rotation
+        autoRefreshToken: false,
+        persistSession: false,
+        detectSessionInUrl: false,
         flowType: "pkce",
       },
     });

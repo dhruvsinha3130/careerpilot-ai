@@ -1337,7 +1337,7 @@ def test_preferences_prompt_sync_and_job_search_resilience():
             body_z = chat_zero.json()
             assert body_z["action_data"]["zero_results"] is True
             assert body_z["action_data"]["retry_recommended"] is True
-            assert "No matching live jobs" in body_z["message"]["content"]
+            assert "No matching opportunities" in body_z["message"]["content"]
             assert "Scored and ranked 0" not in body_z["message"]["content"]
     finally:
         if uid and app_settings.supabase_configured:

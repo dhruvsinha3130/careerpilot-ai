@@ -225,6 +225,12 @@ def _mask_secret(val: str) -> str:
     return f"{val[:4]}...{val[-4:]}"
 
 
+async def _run_db(fn, *args, **kwargs):
+    if db.active_mode == "supabase":
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    return fn(*args, **kwargs)
+
+
 # ======================== HEALTH ========================
 @app.get("/api/health")
 async def health_check() -> Dict[str, Any]:
@@ -312,7 +318,7 @@ async def auth_refresh(body: RefreshTokenRequest) -> Dict[str, Any]:
 
 @app.get("/api/auth/me")
 async def auth_me(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    profile = db.select_one("profiles", id=user["id"]) or {}
+    profile = await _run_db(db.select_one, "profiles", id=user["id"]) or {}
     return {"user": user, "profile": profile}
 
 
@@ -824,10 +830,11 @@ async def analyze_resume_endpoint(
 
 @app.get("/api/resumes")
 async def list_resumes(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    resumes = db.select_all("resumes", user_id=user["id"], order_by="created_at")
+    resumes = await _run_db(db.select_all, "resumes", user_id=user["id"], order_by="created_at")
     safe_list = []
     for r in resumes:
         meta = (r.get("structured_data") or {}).get("_file_meta") or {}
+        has_extracted = bool((r.get("extracted_text") or r.get("parsed_text") or "").strip())
         safe_list.append({
             **r,
             "original_storage_path": "",
@@ -837,7 +844,7 @@ async def list_resumes(user: Dict[str, Any] = Depends(get_current_user)) -> Dict
             "storage_verified": meta.get("storage_verified", True),
             "storage_provider": meta.get("storage_provider", "supabase_storage" if settings.supabase_configured else "local_disk"),
             "storage_status": "Verified in Supabase Storage" if meta.get("storage_provider") == "supabase_storage" else "Verified in Local Storage",
-            "extraction_status": meta.get("extraction_status", "succeeded" if (r.get("parsed_text") or "").strip() else "failed"),
+            "extraction_status": meta.get("extraction_status", "succeeded" if has_extracted else "failed"),
             "extracted_at": meta.get("extracted_at") or r.get("updated_at") or r.get("created_at") or "",
             "extraction_error": meta.get("extraction_error", ""),
             "missing_sections": meta.get("missing_sections", []),
@@ -876,7 +883,7 @@ async def customize_resumes(body: CustomizeResumeRequest, user: Dict[str, Any] =
 @app.put("/api/resumes/{resume_id}")
 async def update_resume(resume_id: str, body: ResumeUpdateRequest, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     uid = user["id"]
-    res = db.select_one("resumes", id=resume_id, user_id=uid)
+    res = await _run_db(db.select_one, "resumes", id=resume_id, user_id=uid)
     if not res:
         raise HTTPException(status_code=404, detail="Resume not found.")
 
@@ -895,8 +902,8 @@ async def update_resume(resume_id: str, body: ResumeUpdateRequest, user: Dict[st
     layout_meta = sd.get("_layout") or {}
     docx_bytes = _build_docx_from_structured(sd, layout_meta)
     pdf_bytes = _build_pdf_from_structured(sd, layout_meta)
-    docx_path = db.save_file_bytes(uid, f"customized/{resume_id}_v{res['version']}.docx", docx_bytes)
-    pdf_path = db.save_file_bytes(uid, f"customized/{resume_id}_v{res['version']}.pdf", pdf_bytes)
+    docx_path = await _run_db(db.save_file_bytes, uid, f"customized/{resume_id}_v{res['version']}.docx", docx_bytes)
+    pdf_path = await _run_db(db.save_file_bytes, uid, f"customized/{resume_id}_v{res['version']}.pdf", pdf_bytes)
 
     updates = {
         "structured_data": sd,
@@ -905,23 +912,23 @@ async def update_resume(resume_id: str, body: ResumeUpdateRequest, user: Dict[st
         "status": body.status or res.get("status", "drafted"),
         "updated_at": utc_now(),
     }
-    updated = db.update_by_id("resumes", resume_id, uid, updates)
+    updated = await _run_db(db.update_by_id, "resumes", resume_id, uid, updates)
 
     # Sync edits to an original/master resume back into the user's profile
     if not res.get("job_id"):
-        prof = db.select_one("profiles", user_id=uid) or {}
+        prof = await _run_db(db.select_one, "profiles", id=uid) or {}
         if prof:
             prof_updates: Dict[str, Any] = {"updated_at": utc_now()}
             for key in ("full_name", "phone", "location", "headline", "summary", "skills", "education", "experience", "projects", "certifications"):
                 if key in sd and sd.get(key) is not None:
                     prof_updates[key] = sd.get(key)
-            db.upsert("profiles", {**prof, **prof_updates, "user_id": uid}, on_conflict="user_id")
+            await _run_db(db.upsert, "profiles", {**prof, **prof_updates, "id": uid}, conflict_cols=["id"])
     return {"resume": updated}
 
 
 @app.post("/api/resumes/{resume_id}/approve")
 async def approve_resume(resume_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    updated = db.update_by_id("resumes", resume_id, user["id"], {"status": "approved", "updated_at": utc_now()})
+    updated = await _run_db(db.update_by_id, "resumes", resume_id, user["id"], {"status": "approved", "updated_at": utc_now()})
     if not updated:
         raise HTTPException(status_code=404, detail="Resume not found.")
     return {"resume": updated}
@@ -933,7 +940,7 @@ async def download_resume(
     fmt: str = Query("pdf", pattern="^(pdf|docx)$"),
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Response:
-    res = db.select_one("resumes", id=resume_id, user_id=user["id"])
+    res = await _run_db(db.select_one, "resumes", id=resume_id, user_id=user["id"])
     if not res:
         raise HTTPException(status_code=404, detail="Resume not found.")
 
@@ -941,7 +948,7 @@ async def download_resume(
     if not path and res.get("is_original") and res.get("file_type") == fmt:
         path = res.get("original_storage_path")
 
-    content = db.read_file_bytes(path or "")
+    content = await _run_db(db.read_file_bytes, path or "")
     if not content:
         # Rebuild cleanly from structured data if needed
         sd = res.get("structured_data") or {}
@@ -1863,13 +1870,13 @@ async def answer_mock(body: MockInterviewAnswerRequest, user: Dict[str, Any] = D
 # ======================== AGENT ACTIVITY & NOTIFICATIONS ========================
 @app.get("/api/activities")
 async def list_activities(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    return {"activities": db.select_all("agent_activities", user_id=user["id"], order_by="started_at")}
+    return {"activities": await _run_db(db.select_all, "agent_activities", user_id=user["id"], order_by="started_at")}
 
 
 @app.get("/api/search-runs/{run_id}")
 async def get_search_run_endpoint(run_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     from .agents.orchestrator import get_search_run
-    run = get_search_run(user["id"], run_id)
+    run = await _run_db(get_search_run, user["id"], run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Search run not found.")
     return {"search_run": run}
@@ -1881,7 +1888,7 @@ async def get_conversation_search_run_endpoint(
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     from .agents.orchestrator import get_latest_search_run
-    run = get_latest_search_run(user["id"], conversation_id)
+    run = await _run_db(get_latest_search_run, user["id"], conversation_id)
     return {"search_run": run}
 
 

@@ -5,7 +5,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from ..database import db, utc_now
+from ..database import db, merge_effective_preferences, utc_now
 from ..services.llm_service import llm_service, LLMNotConfiguredError, LLMQuotaError
 from .job_hunter import run_job_hunter
 from .job_matcher import compute_batch_summary, score_jobs_for_user
@@ -200,13 +200,20 @@ def _finish_activity(aid: str, user_id: str, status: str, summary: str, details:
     )
 
 
+async def _run_db(fn, *args, **kwargs):
+    if db.active_mode == "supabase":
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    return fn(*args, **kwargs)
+
+
 def _heuristic_parse_command(command: str) -> Dict[str, Any]:
     low = command.lower().strip()
     count_m = re.search(r"\b(\d{1,2})\b", low)
     count = int(count_m.group(1)) if count_m else 20
 
+    loc_probe = re.sub(r"\b(?:posted\s+)?(?:in\s+(?:the\s+)?|from\s+|within\s+|over\s+the\s+)?(?:(?:last|past|within)\s*\d+\s*(?:days?|hours?|hrs?)|(?:last\s+)?24h)\b", " ", command, flags=re.I)
     loc = ""
-    loc_m = re.search(r"\bin\s+([a-zA-Z\s,]+?)(?:\s+with|\s+for|\.|,|$)", command, re.I)
+    loc_m = re.search(r"\bin\s+([a-zA-Z\s,]+?)(?:\s+with|\s+for|\.|,|$)", loc_probe, re.I)
     if loc_m:
         loc = loc_m.group(1).strip()
 
@@ -232,25 +239,6 @@ def _heuristic_parse_command(command: str) -> Dict[str, Any]:
                 "referral_only": "referral" in low,
             },
         }
-    if any(k in low for k in ("exclude compan", "last 7 days", "last 14 days", "last 30 days", "more jobs", "new jobs")):
-        days_m = re.search(r"last\s*(\d+)\s*day", low)
-        days_val = int(days_m.group(1)) if days_m else (7 if "7 day" in low else None)
-        excl_comp = "exclude" in low and "compan" in low
-        role = re.sub(r"@?careerpilot", "", command, flags=re.I)
-        role = re.sub(r"\b(find|me|more|new|search|for|get|posted|in|the|last|\d+|days?|jobs?|openings?|exclude|companies|already|shown)\b", " ", role, flags=re.I)
-        role = re.sub(r"\s+", " ", role).strip(" .,")
-        return {
-            "intent": "find_jobs",
-            "params": {
-                "role": role,
-                "location": loc,
-                "count": min(max(count, 5), 50),
-                "experience_level": "fresher" if "fresher" in low else "",
-                "work_mode": "remote" if "remote" in low else "",
-                "posted_within_days": days_val,
-                "exclude_shown_companies": excl_comp,
-            },
-        }
     if any(k in low for k in ("only show", "filter", "exclude jobs", "more than", "less than")) and any(k in low for k in ("remote", "year", "yrs", "experience", "hybrid", "intern", "full")) and not any(k in low for k in ("find", "search", "discover", "opportunities", "openings")):
         max_yrs = None
         ym = re.search(r"more than\s*(\d+)\s*year", low)
@@ -269,10 +257,16 @@ def _heuristic_parse_command(command: str) -> Dict[str, Any]:
     if any(k in low for k in ("interview", "mock interview", "prepare me for", "prepare my interview")):
         comp_m = re.search(r"\b(?:at|for)\s+([a-zA-Z0-9\s.&\-]{2,40})$", command, re.I)
         return {"intent": "interview_prep", "params": {"company_hint": comp_m.group(1).strip() if comp_m else ""}}
-    if any(k in low for k in ("find", "search", "discover", "look for", "recommend", "jobs", "openings", "internships", "hiring", "similar jobs")):
+    if any(k in low for k in ("match jobs", "match my jobs", "score jobs", "score my jobs", "rank jobs", "rank my jobs", "match and rank")) and not any(k in low for k in ("find", "search", "discover", "look for", "recommend", "more jobs", "new jobs")):
+        return {"intent": "match_jobs", "params": {}}
+    if any(k in low for k in ("find", "search", "discover", "look for", "recommend", "jobs", "openings", "internships", "hiring", "similar jobs", "exclude compan", "more jobs", "new jobs")):
+        excl_comp = "exclude" in low and "compan" in low
+        # Strip explicit date-window clauses before extracting role or location so "in the last 7 days" never looks like a city
+        cmd_no_days = re.sub(r"\b(?:posted\s+)?(?:in\s+(?:the\s+)?|from\s+|within\s+|over\s+the\s+)?(?:(?:last|past|within)\s*\d+\s*(?:days?|hours?|hrs?)|(?:last\s+)?24h)\b", " ", command, flags=re.I)
+
         # Parse structured long preference-driven prompts (e.g. "Prioritize Python Developer, AI/ML Engineer...") cleanly
         roles_extracted: List[str] = []
-        prio_m = re.search(r"prioritiz(?:e|ing)\s+([^.;\n]+)", command, re.I)
+        prio_m = re.search(r"prioritiz(?:e|ing)\s+([^.;\n]+)", cmd_no_days, re.I)
         if prio_m:
             raw_roles = re.sub(r"\broles?\b.*$", "", prio_m.group(1), flags=re.I).strip()
             parts = [re.sub(r"^and\s+", "", p.strip(), flags=re.I) for p in re.split(r",|\band\b", raw_roles) if p.strip()]
@@ -281,9 +275,15 @@ def _heuristic_parse_command(command: str) -> Dict[str, Any]:
         elif "saved preferences" in low or "uploaded resume" in low:
             role = ""
         else:
-            role = re.sub(r"@?careerpilot", "", command, flags=re.I)
-            role = re.sub(r"\bin\s+[a-zA-Z\s,–-]+?(?=\s+(?:with|for|based|prioritiz|match)|\.|,|$)", " ", role, flags=re.I)
-            role = re.sub(r"\b(find|me|the|latest|more|similar|relevant|friendly|fresher-friendly|requiring|search|for|get|remote|hybrid|onsite|on-site|full[- ]?time|internship|\d+|0[-–]1\s*years?|1[-–]2\s*years?|2[-–]3\s*years?|years?|fresher[s]?|entry[- ]?level|jobs?|job\s+opportunities|opportunities|openings?)\b", " ", role, flags=re.I)
+            role = re.sub(r"@?careerpilot", "", cmd_no_days, flags=re.I)
+            role = re.sub(r"\bexclude\s+compan(?:y|ies)(?:\s+already\s+shown)?(?:\s+and)?\b", " ", role, flags=re.I)
+            role = re.sub(r"\balready\s+shown\b", " ", role, flags=re.I)
+            role = re.sub(r"\bwork\s*mode[s]?\s*:[^.;\n]+", " ", role, flags=re.I)
+            role = re.sub(r"\btarget\s+industr(?:y|ies)\s*:[^.;\n]+", " ", role, flags=re.I)
+            role = re.sub(r"\bin\s+[a-zA-Z\s,–-]+?(?=\s+(?:based\s+on|with|for|prioritiz|match|filter)|\.|$)", " ", role, flags=re.I)
+            role = re.sub(r"[.;:]+", " ", role)
+            role = re.sub(r"\b(find|me|the|latest|more|new|similar|relevant|friendly|fresher-friendly|requiring|search|for|get|remote|hybrid|onsite|on-site|full[- ]?time|internship|posted|24h|24\s*hours?|filter|by|\d+|0[-–]1\s*years?|1[-–]2\s*years?|2[-–]3\s*years?|years?|fresher[s]?|entry[- ]?level|jobs?|job\s+opportunities|opportunities|openings?)\b", " ", role, flags=re.I)
+            role = re.sub(r"^(?:and|with|for|from)\b|\b(?:and|with|for|from)$", " ", role, flags=re.I)
             role = re.sub(r"\s+", " ", role).strip(" .,")
             if len(role.split()) > 5:
                 role = " ".join(role.split()[:4])
@@ -295,7 +295,7 @@ def _heuristic_parse_command(command: str) -> Dict[str, Any]:
 
         # Clean location extraction that stops cleanly before "based on" / "with" / "for" / "Filter by"
         clean_loc = ""
-        loc_m2 = re.search(r"\bin\s+([a-zA-Z\s,–-]+?)(?:\s+(?:based\s+on|with|for|prioritiz|match|filter)|\.|$)", command, re.I)
+        loc_m2 = re.search(r"\bin\s+([a-zA-Z\s,–-]+?)(?:\s+(?:based\s+on|with|for|prioritiz|match|filter)|\.|$)", cmd_no_days, re.I)
         if loc_m2:
             clean_loc = loc_m2.group(1).strip().strip(",")
         else:
@@ -335,7 +335,9 @@ def _heuristic_parse_command(command: str) -> Dict[str, Any]:
         ind_m = re.search(r"target\s+industr(?:y|ies):\s*([^.;\n]+)", command, re.I)
         industries_extracted = [x.strip() for x in ind_m.group(1).split(",") if x.strip()] if ind_m else []
 
-        days_w = 1 if ("24h" in low or "24 hour" in low) else (3 if "latest" in low else None)
+        # Only restrict posted_within_days when user specifies an explicit time window (never for "latest")
+        days_m = re.search(r"(?:last|past|within)\s*(\d+)\s*day", low)
+        days_w = 1 if ("24h" in low or "24 hour" in low) else (int(days_m.group(1)) if days_m else None)
         return {
             "intent": "find_jobs",
             "params": {
@@ -348,6 +350,7 @@ def _heuristic_parse_command(command: str) -> Dict[str, Any]:
                 "work_modes": work_modes_list,
                 "industries": industries_extracted,
                 "posted_within_days": days_w,
+                "exclude_shown_companies": excl_comp,
             },
         }
     if any(k in low for k in ("match", "score jobs", "rank jobs")):
@@ -421,29 +424,29 @@ Return JSON: {{"intent": "...", "params": {{...}}}}"""
 
 
 async def analyze_profile_and_resume(user_id: str, conversation_id: Optional[str] = None) -> Dict[str, Any]:
-    aid = _log_activity(user_id, "Resume Analysis Agent", "Analyze uploaded resume & profile", "running", 35, "Extracting skills, projects, keywords, and improvement suggestions...")
-    profile = dict(db.select_one("profiles", id=user_id) or {})
-    prefs = db.select_one("job_preferences", user_id=user_id) or {}
+    aid = await _run_db(_log_activity, user_id, "Resume Analysis Agent", "Analyze uploaded resume & profile", "running", 35, "Extracting skills, projects, keywords, and improvement suggestions...")
+    profile = dict(await _run_db(db.select_one, "profiles", id=user_id) or {})
+    prefs = await _run_db(db.select_one, "job_preferences", user_id=user_id) or {}
     target_resume = None
     if conversation_id:
-        conv = db.get_conversation(user_id, conversation_id)
+        conv = await _run_db(db.get_conversation, user_id, conversation_id)
         if conv:
             if conv.get("preferences"):
-                prefs = {**prefs, **conv["preferences"]}
+                prefs = merge_effective_preferences(prefs, conv["preferences"])
             rid = conv.get("resume_id") or (conv.get("workflow_state") or {}).get("resume_id")
             if rid:
-                target_resume = db.select_one("resumes", id=rid, user_id=user_id)
+                target_resume = await _run_db(db.select_one, "resumes", id=rid, user_id=user_id)
     if not target_resume:
-        resumes = db.select_all("resumes", user_id=user_id, order_by="created_at")
+        resumes = await _run_db(db.select_all, "resumes", user_id=user_id, order_by="created_at")
         originals = [r for r in resumes if r.get("is_original")]
         target_resume = originals[0] if originals else (resumes[0] if resumes else None)
 
     sd = (target_resume or {}).get("structured_data") or {}
     if not target_resume and not profile.get("skills"):
-        _finish_activity(aid, user_id, "failed", "No resume uploaded to analyze.")
+        await _run_db(_finish_activity, aid, user_id, "failed", "No resume uploaded to analyze.")
         raise ValueError("Please upload your resume first before running profile analysis.")
     if target_resume and len((target_resume.get("extracted_text") or "").strip()) < 40 and not sd.get("skills") and not sd.get("projects"):
-        _finish_activity(aid, user_id, "failed", "Uploaded resume text could not be parsed cleanly.")
+        await _run_db(_finish_activity, aid, user_id, "failed", "Uploaded resume text could not be parsed cleanly.")
         raise ValueError("Could not extract readable text from your uploaded resume. Please upload a clean text-based PDF or DOCX.")
 
     skills = list(dict.fromkeys([*(sd.get("skills") or []), *(profile.get("skills") or [])]))
@@ -587,14 +590,14 @@ async def handle_careerpilot_command(
 ) -> Dict[str, Any]:
     ctx = dict(context or {})
     conv_id = conversation_id or ctx.get("conversation_id") or ""
-    conv = db.get_conversation(user_id, conv_id) if conv_id else None
+    conv = await _run_db(db.get_conversation, user_id, conv_id) if conv_id else None
     if conv_id and not conv:
-        conv = db.create_conversation(user_id, title=_auto_title_from_command(command))
+        conv = await _run_db(db.create_conversation, user_id, title=_auto_title_from_command(command))
         conv_id = conv["id"]
 
     # Auto-title new chat on first prompt
     if conv and conv.get("title") in ("New Job Search", "New Chat", ""):
-        db.update_conversation(user_id, conv_id, {"title": _auto_title_from_command(command)})
+        await _run_db(db.update_conversation, user_id, conv_id, {"title": _auto_title_from_command(command)})
 
     parsed = await parse_command(user_id, command)
     intent = parsed.get("intent", "general_chat")
@@ -603,7 +606,7 @@ async def handle_careerpilot_command(
     # Deduplicate in-flight identical searches BEFORE persisting a duplicate user/assistant message
     if intent == "find_jobs":
         idem_key = _make_search_run_idempotency_key(user_id, conv_id or "", command)
-        existing_run = find_inflight_search_run(user_id, idem_key, max_age_seconds=120)
+        existing_run = await _run_db(find_inflight_search_run, user_id, idem_key, max_age_seconds=120)
         if existing_run:
             return {
                 "reply": "A matching job search is already running in this conversation.",
@@ -617,7 +620,8 @@ async def handle_careerpilot_command(
             }
 
     # Store user message scoped to conversation_id (only after idempotency guard passes)
-    db.upsert(
+    await _run_db(
+        db.upsert,
         "chat_messages",
         {
             "id": str(uuid.uuid4()),
@@ -629,9 +633,9 @@ async def handle_careerpilot_command(
         },
     )
 
-    master_aid = _log_activity(user_id, "CareerPilot", command, "running", 20, "Understanding command & checking conversation context...")
+    master_aid = await _run_db(_log_activity, user_id, "CareerPilot", command, "running", 20, "Understanding command & checking conversation context...")
 
-    all_jobs_user = db.select_all("jobs", user_id=user_id, order_by="match_score")
+    all_jobs_user = await _run_db(db.select_all, "jobs", user_id=user_id, order_by="match_score")
     if conv:
         wf = conv.get("workflow_state") or {}
         conv_jids = set(wf.get("job_ids") or [])
@@ -677,38 +681,61 @@ async def handle_careerpilot_command(
             "application_status": j.get("application_status", "Discovered"),
         }
 
+    active_run: Optional[Dict[str, Any]] = None
+    aid1: Optional[str] = None
+    aid2: Optional[str] = None
+    aid1_done = False
+    aid2_done = False
+
     try:
         if intent == "find_jobs":
-            run = create_search_run(user_id, conv_id or "", command)
-            run = set_search_run_stage(user_id, run, "resume", "completed", "Checked active conversation resume.")
-            run = set_search_run_stage(user_id, run, "skills", "completed", "Loaded extracted skills & project stack.")
-            run = set_search_run_stage(user_id, run, "preferences", "completed", "Merged saved & conversation preferences.")
-            run = set_search_run_stage(user_id, run, "discover", "running", "Querying available job sources...")
+            # Inherit conversation's prior search parameters on blank follow-ups like "Find 20 more jobs" / "Exclude shown companies"
+            is_followup_more = ("more" in command.lower()) or bool(params.get("exclude_shown_companies"))
+            if is_followup_more and conv:
+                last_sp = ((conv.get("workflow_state") or {}).get("last_search_params")) or {}
+                if last_sp:
+                    if not params.get("role") and not params.get("roles"):
+                        if last_sp.get("role"):
+                            params["role"] = last_sp["role"]
+                        if last_sp.get("roles"):
+                            params["roles"] = list(last_sp["roles"])
+                    if not params.get("location") and last_sp.get("location"):
+                        params["location"] = last_sp["location"]
+                    if not params.get("experience_level") and last_sp.get("experience_level"):
+                        params["experience_level"] = last_sp["experience_level"]
+                    if not params.get("work_mode") and not params.get("work_modes"):
+                        if last_sp.get("work_mode"):
+                            params["work_mode"] = last_sp["work_mode"]
+                        if last_sp.get("work_modes"):
+                            params["work_modes"] = list(last_sp["work_modes"])
+                    if not params.get("industries") and last_sp.get("industries"):
+                        params["industries"] = list(last_sp["industries"])
+
+            run = await _run_db(create_search_run, user_id, conv_id or "", command)
+            active_run = run
+            run = await _run_db(set_search_run_stage, user_id, run, "resume", "completed", "Checked active conversation resume.")
+            run = await _run_db(set_search_run_stage, user_id, run, "skills", "completed", "Loaded extracted skills & project stack.")
+            run = await _run_db(set_search_run_stage, user_id, run, "preferences", "completed", "Merged saved & conversation preferences.")
+            run = await _run_db(set_search_run_stage, user_id, run, "discover", "running", "Querying available job sources...")
+            active_run = run
 
             _finish_activity(master_aid, user_id, "completed", "Initialized CareerPilot AI Team & saved preferences.")
             aid1 = _log_activity(user_id, "Job Hunter", command, "running", 25, "Job Hunter discovering opportunities across available sources...")
             excl_comps = [j.get("company", "") for j in all_jobs] if params.get("exclude_shown_companies") else []
-            try:
-                search_res = await run_job_hunter(
-                    user_id=user_id,
-                    role=params.get("role") or "",
-                    roles=params.get("roles") or None,
-                    location=params.get("location") or "",
-                    experience_level=params.get("experience_level") or "",
-                    work_mode=params.get("work_mode") or "",
-                    work_modes=params.get("work_modes") or None,
-                    industries=params.get("industries") or None,
-                    limit=int(params.get("count") or 20),
-                    conversation_id=conv_id or None,
-                    exclude_companies=excl_comps,
-                    posted_within_days=params.get("posted_within_days"),
-                )
-            except Exception as hunter_exc:
-                run["status"] = "failed"
-                run["error"] = str(hunter_exc)
-                run["completed_at"] = utc_now()
-                set_search_run_stage(user_id, run, "discover", "failed", str(hunter_exc)[:160])
-                raise
+            search_res = await run_job_hunter(
+                user_id=user_id,
+                role=params.get("role") or "",
+                roles=params.get("roles") or None,
+                location=params.get("location") or "",
+                experience_level=params.get("experience_level") or "",
+                work_mode=params.get("work_mode") or "",
+                work_modes=params.get("work_modes") or None,
+                industries=params.get("industries") or None,
+                limit=int(params.get("count") or 20),
+                conversation_id=conv_id or None,
+                exclude_companies=excl_comps,
+                posted_within_days=params.get("posted_within_days"),
+            )
 
             run["resume_id"] = search_res.get("resume_id") or ""
             run["resume_version"] = int(search_res.get("resume_version") or 1)
@@ -719,9 +746,10 @@ async def handle_careerpilot_command(
             run["source_statuses"] = search_res.get("source_statuses") or []
             run["duplicates_flagged"] = int(search_res.get("duplicates_flagged") or 0)
             run["excluded_count"] = int(search_res.get("excluded_count") or 0)
-            run = set_search_run_stage(user_id, run, "discover", "completed", f"Discovered {search_res['total_found']} unique real job(s).")
-            run = set_search_run_stage(user_id, run, "descriptions", "completed", f"Checked descriptions ({search_res.get('excluded_count', 0)} filtered).")
-            run = set_search_run_stage(user_id, run, "match", "running", "Matching jobs against uploaded resume...")
+            run = await _run_db(set_search_run_stage, user_id, run, "discover", "completed", f"Discovered {search_res['total_found']} unique real job(s).")
+            run = await _run_db(set_search_run_stage, user_id, run, "descriptions", "completed", f"Checked descriptions ({search_res.get('excluded_count', 0)} filtered).")
+            run = await _run_db(set_search_run_stage, user_id, run, "match", "running", "Matching jobs against uploaded resume...")
+            active_run = run
 
             _finish_activity(
                 aid1,
@@ -729,28 +757,43 @@ async def handle_careerpilot_command(
                 "completed",
                 f"Found {search_res['total_found']} unique real jobs ({search_res.get('duplicates_flagged', 0)} duplicates removed, {search_res.get('excluded_count', 0)} ineligible filtered).",
             )
+            aid1_done = True
 
             aid2 = _log_activity(user_id, "Job Matcher", "Score & rank discovered jobs", "running", 65, "Matching and ranking jobs against uploaded resume...")
             new_ids = [j["id"] for j in search_res["jobs"]]
             scored: List[Dict[str, Any]] = []
             resume_notice = ""
+            explicit_req_roles = [
+                r.strip()
+                for r in dict.fromkeys([*(params.get("roles") or []), params.get("role") or ""])
+                if isinstance(r, str) and r.strip()
+            ]
             if new_ids:
                 try:
-                    scored = await score_jobs_for_user(user_id, new_ids, conversation_id=conv_id or None)
+                    scored = await score_jobs_for_user(
+                        user_id,
+                        new_ids,
+                        conversation_id=conv_id or None,
+                        requested_roles=explicit_req_roles or None,
+                    )
                     _finish_activity(aid2, user_id, "completed", f"Scored and ranked {len(scored)} unique jobs.")
-                    run = set_search_run_stage(user_id, run, "match", "completed", f"Scored {len(scored)} jobs against resume.")
+                    aid2_done = True
+                    run = await _run_db(set_search_run_stage, user_id, run, "match", "completed", f"Scored {len(scored)} jobs against resume.")
                 except ValueError as resume_err:
                     # Keep genuinely discovered jobs visible even if no resume is uploaded yet; mark unscored honestly
                     resume_notice = str(resume_err)
                     scored = search_res["jobs"]
                     _finish_activity(aid2, user_id, "completed", f"Returned {len(scored)} jobs (unscored — upload resume to compute match scores).")
-                    run = set_search_run_stage(user_id, run, "match", "completed", "Pending resume upload — returned unscored jobs.")
+                    aid2_done = True
+                    run = await _run_db(set_search_run_stage, user_id, run, "match", "completed", "Pending resume upload — returned unscored jobs.")
             else:
                 _finish_activity(aid2, user_id, "completed", "0 matching jobs returned by Job Hunter.")
-                run = set_search_run_stage(user_id, run, "match", "completed", "0 qualifying listings to score.")
+                aid2_done = True
+                run = await _run_db(set_search_run_stage, user_id, run, "match", "completed", "0 qualifying listings to score.")
 
-            run = set_search_run_stage(user_id, run, "rank", "completed", f"Ranked {len(scored)} opportunities.")
-            run = set_search_run_stage(user_id, run, "save", "running", "Saving results & HR signals...")
+            run = await _run_db(set_search_run_stage, user_id, run, "rank", "completed", f"Ranked {len(scored)} opportunities.")
+            run = await _run_db(set_search_run_stage, user_id, run, "save", "running", "Saving results & HR signals...")
+            active_run = run
 
             # Automated connected HR Radar discovery bounded tightly within request budget
             aid_shortlist = _log_activity(user_id, "CareerPilot", "Preparing shortlist & HR signals", "running", 88, "Preparing shortlisted candidates & scanning HR Radar...")
@@ -804,7 +847,27 @@ async def handle_careerpilot_command(
             run["contacts_synced"] = contacts_synced
             run["status"] = "completed"
             run["completed_at"] = utc_now()
-            run = set_search_run_stage(user_id, run, "save", "completed", f"Saved {len(scored)} unique job(s), {hr_found} HR signal(s), and {contacts_synced} contact(s).")
+            run = await _run_db(set_search_run_stage, user_id, run, "save", "completed", f"Saved {len(scored)} unique job(s), {hr_found} HR signal(s), and {contacts_synced} contact(s).")
+            active_run = run
+            if conv_id:
+                await _run_db(
+                    db.update_conversation,
+                    user_id,
+                    conv_id,
+                    {
+                        "workflow_state": {
+                            "last_search_params": {
+                                "role": params.get("role") or "",
+                                "roles": params.get("roles") or [],
+                                "location": params.get("location") or "",
+                                "experience_level": params.get("experience_level") or "",
+                                "work_mode": params.get("work_mode") or "",
+                                "work_modes": params.get("work_modes") or [],
+                                "industries": params.get("industries") or [],
+                            }
+                        }
+                    },
+                )
 
             loc_str = f" in **{search_res['location']}**" if search_res["location"] else ""
             resume_note = f"\n\n> **Note:** {resume_notice} Match scores are hidden until a resume is uploaded." if resume_notice else ""
@@ -870,8 +933,8 @@ async def handle_careerpilot_command(
             action_data["excluded_jobs"] = search_res.get("excluded_jobs", [])
             action_data["batch_summary"] = compute_batch_summary(
                 scored,
-                db.select_all("referral_contacts", user_id=user_id),
-                [r for r in db.select_all("resumes", user_id=user_id) if not r.get("is_original")],
+                await _run_db(db.select_all, "referral_contacts", user_id=user_id),
+                [r for r in await _run_db(db.select_all, "resumes", user_id=user_id) if not r.get("is_original")],
                 duplicates_flagged=search_res.get("duplicates_flagged", 0),
                 excluded_count=search_res.get("excluded_count", 0),
             )
@@ -1017,10 +1080,10 @@ async def handle_careerpilot_command(
             action_data["route"] = "/"
 
         elif intent == "analyze_resume":
-            res_out = await analyze_profile_and_resume(user_id)
+            res_out = await analyze_profile_and_resume(user_id, conversation_id=conv_id or None)
             an = res_out["analysis"]
             if conv_id:
-                db.update_conversation(user_id, conv_id, {"workflow_state": {"analysis": an}})
+                await _run_db(db.update_conversation, user_id, conv_id, {"workflow_state": {"analysis": an}})
             reply = (
                 f"**Resume & Profile Analysis Completed**\n\n"
                 f"- **Skills Detected ({len(an['skills_detected'])}):** {', '.join(an['skills_detected'][:15]) or 'None detected'}\n"
@@ -1040,9 +1103,13 @@ async def handle_careerpilot_command(
                 action_data["retry_recommended"] = True
                 action_data["route"] = "/"
             else:
-                aid = _log_activity(user_id, "Job Matcher", command, "running", 40, "Evaluating jobs against your resume...")
-                scored = await score_jobs_for_user(user_id, [j["id"] for j in all_jobs] if conv else None)
-                _finish_activity(aid, user_id, "completed", f"Ranked {len(scored)} jobs.")
+                aid = await _run_db(_log_activity, user_id, "Job Matcher", command, "running", 40, "Evaluating jobs against your resume...")
+                scored = await score_jobs_for_user(
+                    user_id,
+                    [j["id"] for j in all_jobs] if conv else None,
+                    conversation_id=conv_id or None,
+                )
+                await _run_db(_finish_activity, aid, user_id, "completed", f"Ranked {len(scored)} jobs.")
                 reply = f"Scored and ranked **{len(scored)}** jobs in this conversation against your uploaded resume and preferences."
                 action_data["route"] = "/"
 
@@ -1215,8 +1282,9 @@ async def handle_careerpilot_command(
                         f"_Note: Add a free Gemini API key in Settings for full conversational AI ({exc})._"
                     )
 
-        _finish_activity(master_aid, user_id, "completed", f"Handled command ({intent}).", action_data)
-        db.upsert(
+        await _run_db(_finish_activity, master_aid, user_id, "completed", f"Handled command ({intent}).", action_data)
+        await _run_db(
+            db.upsert,
             "notifications",
             {
                 "id": str(uuid.uuid4()),
@@ -1230,11 +1298,32 @@ async def handle_careerpilot_command(
             },
         )
     except Exception as exc:
-        _finish_activity(master_aid, user_id, "failed", str(exc))
+        await _run_db(_finish_activity, master_aid, user_id, "failed", str(exc))
+        if aid1 and not aid1_done:
+            await _run_db(_finish_activity, aid1, user_id, "failed", str(exc))
+        if aid2 and not aid2_done:
+            await _run_db(_finish_activity, aid2, user_id, "failed", str(exc))
+        if active_run and active_run.get("status") == "running":
+            failed_run = dict(active_run)
+            failed_run["status"] = "failed"
+            failed_run["error"] = str(exc)
+            failed_run["completed_at"] = utc_now()
+            err_detail = str(exc)[:160]
+            for st in failed_run.get("stages") or []:
+                if st.get("status") == "running":
+                    st["status"] = "failed"
+                    st["detail"] = err_detail
+                    st["updated_at"] = failed_run["completed_at"]
+            try:
+                failed_run = await _run_db(_persist_search_run_record, user_id, failed_run)
+            except Exception:
+                pass
+            action_data["search_run"] = failed_run
         action_data["error"] = str(exc)
         reply = f"CareerPilot encountered an issue: {exc}"
 
-    assistant_msg = db.upsert(
+    assistant_msg = await _run_db(
+        db.upsert,
         "chat_messages",
         {
             "id": str(uuid.uuid4()),

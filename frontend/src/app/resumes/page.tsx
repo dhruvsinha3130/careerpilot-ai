@@ -72,8 +72,8 @@ export default function MyResumeUploadPage() {
   const validateAndPick = (file: File | null | undefined) => {
     if (!file) return;
     const ext = file.name.split(".").pop()?.toLowerCase() || "";
-    if (!["pdf", "docx"].includes(ext)) {
-      setError("Only PDF (.pdf) and Word (.docx) resumes are supported.");
+    if (!["pdf", "docx", "txt"].includes(ext)) {
+      setError("Only PDF (.pdf), Word (.docx), and Text (.txt) resumes are supported.");
       return;
     }
     if (file.size > 10 * 1024 * 1024) {
@@ -226,7 +226,7 @@ export default function MyResumeUploadPage() {
         <input
           ref={fileInputRef}
           type="file"
-          accept=".pdf,.docx"
+          accept=".pdf,.docx,.txt"
           className="hidden"
           onChange={(e) => validateAndPick(e.target.files?.[0])}
         />
@@ -256,11 +256,11 @@ export default function MyResumeUploadPage() {
             {uploading
               ? "Uploading & verifying resume..."
               : latestOriginal
-                ? "Drop a new PDF or DOCX to replace or upload a resume"
+                ? "Drop a new PDF, DOCX, or TXT to replace or upload a resume"
                 : "Drag & drop your resume here, or click to browse"}
           </h2>
           <p className="mt-1 text-xs text-[#A1A1AA]">
-            Supported formats: PDF (.pdf) or Word (.docx) up to 10 MB. Stored privately and verified in Supabase Storage.
+            Supported formats: PDF (.pdf), Word (.docx), or Text (.txt) up to 10 MB. Stored privately and verified in Supabase Storage.
           </p>
         </div>
 
