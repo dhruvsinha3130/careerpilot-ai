@@ -189,13 +189,18 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     const onSelected = (e: any) => {
       const cid = e?.detail?.convId || "";
       setActiveConvId(cid);
-      loadConversations(searchQuery);
+    };
+    const onTabSync = (e: any) => {
+      const t = e?.detail?.tab;
+      if (typeof t === "string" && t) setActiveTab(t);
     };
     window.addEventListener("cp:refresh-workflow", onRefresh);
     window.addEventListener("cp:conversation-selected", onSelected);
+    window.addEventListener("cp:tab-selected", onTabSync);
     return () => {
       window.removeEventListener("cp:refresh-workflow", onRefresh);
       window.removeEventListener("cp:conversation-selected", onSelected);
+      window.removeEventListener("cp:tab-selected", onTabSync);
     };
   }, [loadConversations, searchQuery]);
 

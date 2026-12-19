@@ -842,6 +842,7 @@ async def handle_careerpilot_command(
             action_data["search_run"] = run
             action_data["summary_card"] = {
                 "total": len(scored),
+                "requested_limit": int(search_res.get("requested_limit") or params.get("count") or 20),
                 "relevant_count": relevant_m,
                 "raw_retrieved": int(search_res.get("raw_retrieved_count") or len(scored)),
                 "excellent_matches": excellent_m,

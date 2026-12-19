@@ -747,7 +747,8 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fres
                     "count": 0,
                 }
             soup = BeautifulSoup(resp.text, "lxml")
-            cards = soup.select("li")
+            cards = list(soup.select("li"))
+            used_fe = f_e
             # Many Indian entry/junior listings omit LinkedIn's f_E metadata tag; retry once without f_E if empty
             if not cards and fresher_filter:
                 unfiltered_url = (
@@ -758,8 +759,35 @@ async def _fetch_linkedin_guest(query: str, location: str, limit: int = 15, fres
                     r2 = await client.get(unfiltered_url)
                 if r2.status_code == 200:
                     soup = BeautifulSoup(r2.text, "lxml")
-                    cards = soup.select("li")
+                    cards = list(soup.select("li"))
+                    used_fe = ""
                     search_url = f"https://www.linkedin.com/jobs/search/?keywords={quote_plus(query)}&location={quote_plus(loc_norm)}"
+
+            # Polite pagination when user requests more than 10 jobs (stop immediately on empty/rate-limit)
+            pages_fetched = 1
+            if limit > len(cards) and cards:
+                max_pages = min(4, (limit + 9) // 10)
+                for p_idx in range(1, max_pages):
+                    if len(cards) >= limit:
+                        break
+                    start_off = p_idx * 10
+                    next_url = (
+                        f"https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+                        f"?keywords={quote_plus(query)}&location={quote_plus(loc_norm)}{used_fe}&start={start_off}"
+                    )
+                    try:
+                        await asyncio.sleep(0.35)
+                        async with _get_linkedin_sem():
+                            rp = await client.get(next_url)
+                        if rp.status_code != 200:
+                            break
+                        more = BeautifulSoup(rp.text, "lxml").select("li")
+                        if not more:
+                            break
+                        cards.extend(more)
+                        pages_fetched += 1
+                    except Exception:
+                        break
             for card in cards[:limit]:
                 title_el = card.select_one("h3.base-search-card__title") or card.select_one("h3")
                 comp_el = card.select_one("h4.base-search-card__subtitle") or card.select_one("h4")
@@ -1222,7 +1250,7 @@ async def _fetch_greenhouse_boards(query: str, location: str, limit: int = 12) -
     ]
     loc_low = location.lower().strip()
     wants_ind = not any(k in loc_low for k in ("usa", "united states", "uk", "europe", "canada", "international"))
-    per_company_cap = max(2, min(3, (limit + 5) // 6))
+    per_company_cap = max(3, min(6, (limit + 5) // 6))
     india_buckets: List[List[Dict[str, Any]]] = []
     remote_buckets: List[List[Dict[str, Any]]] = []
     try:
@@ -1300,8 +1328,8 @@ async def _fetch_greenhouse_boards(query: str, location: str, limit: int = 12) -
             if jobs:
                 try:
                     await asyncio.wait_for(
-                        asyncio.gather(*[_enrich_gh(j) for j in jobs[:min(14, len(jobs))]], return_exceptions=True),
-                        timeout=5.0,
+                        asyncio.gather(*[_enrich_gh(j) for j in jobs[:min(12, len(jobs))]], return_exceptions=True),
+                        timeout=3.8,
                     )
                 except asyncio.TimeoutError:
                     pass
@@ -1329,7 +1357,7 @@ async def _fetch_ashby_boards(query: str, location: str, limit: int = 12) -> Tup
     ]
     loc_low = location.lower().strip()
     wants_ind = not any(k in loc_low for k in ("usa", "united states", "uk", "europe", "canada", "international"))
-    per_company_cap = max(2, min(3, (limit + 5) // 6))
+    per_company_cap = max(3, min(6, (limit + 5) // 6))
     india_buckets: List[List[Dict[str, Any]]] = []
     remote_buckets: List[List[Dict[str, Any]]] = []
     try:
@@ -1475,7 +1503,7 @@ async def _fetch_lever_boards(query: str, location: str, limit: int = 12) -> Tup
     ]
     loc_low = location.lower().strip()
     wants_ind = not any(k in loc_low for k in ("usa", "united states", "uk", "europe", "canada", "international"))
-    per_company_cap = max(2, min(3, (limit + 5) // 6))
+    per_company_cap = max(3, min(6, (limit + 5) // 6))
     india_buckets: List[List[Dict[str, Any]]] = []
     remote_buckets: List[List[Dict[str, Any]]] = []
     try:
@@ -1664,15 +1692,15 @@ async def _gather_primary_india_boards(
     ats_query: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Primary India-focused sources: LinkedIn Jobs, Internshala, Greenhouse, Lever, Ashby, and company ATS pages."""
-    per_board = max(14, min(32, limit))
+    per_board = max(20, min(60, limit))
     search_loc = loc.strip() or "India"
     q_ats = (ats_query or query).strip()
     tasks = [
-        _run_bounded_source("LinkedIn Jobs", _fetch_linkedin_guest(query, search_loc, limit=per_board, fresher_filter=fresher_filter), timeout_s=13.0),
-        _run_bounded_source("Internshala", _fetch_internshala_public(query, search_loc, limit=min(18, per_board)), timeout_s=9.0),
-        _run_bounded_source("Greenhouse Career Pages", _fetch_greenhouse_boards(q_ats, search_loc, limit=min(32, per_board + 12)), timeout_s=14.0),
-        _run_bounded_source("Lever Career Pages", _fetch_lever_boards(q_ats, search_loc, limit=min(28, per_board + 8)), timeout_s=12.0),
-        _run_bounded_source("Ashby Career Pages", _fetch_ashby_boards(q_ats, search_loc, limit=min(28, per_board + 8)), timeout_s=12.0),
+        _run_bounded_source("LinkedIn Jobs", _fetch_linkedin_guest(query, search_loc, limit=per_board, fresher_filter=fresher_filter), timeout_s=18.0),
+        _run_bounded_source("Internshala", _fetch_internshala_public(query, search_loc, limit=min(25, per_board)), timeout_s=10.0),
+        _run_bounded_source("Greenhouse Career Pages", _fetch_greenhouse_boards(q_ats, search_loc, limit=min(60, per_board + 15)), timeout_s=22.0),
+        _run_bounded_source("Lever Career Pages", _fetch_lever_boards(q_ats, search_loc, limit=min(50, per_board + 10)), timeout_s=18.0),
+        _run_bounded_source("Ashby Career Pages", _fetch_ashby_boards(q_ats, search_loc, limit=min(50, per_board + 10)), timeout_s=18.0),
     ]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     per_source_lists: List[List[Dict[str, Any]]] = []
@@ -1695,7 +1723,7 @@ async def _gather_primary_india_boards(
 
 async def _gather_remote_india_fallback(query: str, loc: str, limit: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Secondary public remote boards (used when primary India results are low or remote-open-to-India requested)."""
-    per_board = max(12, min(20, limit))
+    per_board = max(15, min(35, limit))
     results = await asyncio.gather(
         _run_bounded_source("Remotive", _fetch_remotive(query, limit=per_board), timeout_s=10.0),
         _run_bounded_source("Arbeitnow", _fetch_arbeitnow(query, loc or "India", limit=per_board), timeout_s=10.0),
@@ -1786,12 +1814,17 @@ async def run_job_hunter(
             roles_pool = [fallback_h] if fallback_h else ["Software Developer"]
     eff_role = roles_pool[0]
 
-    eff_skills = list(dict.fromkeys([
+    eff_skills_raw = list(dict.fromkeys([
         *(skills or []),
         *(prefs.get("skills") or []),
         *resume_skills_all,
         *(profile.get("skills") or []),
     ]))
+    _low_prio_skills = {"html", "css", "html5", "css3", "git", "github", "ms office", "excel", "vs code", "vscode", "markdown", "json"}
+    eff_skills = [
+        *[s for s in eff_skills_raw if s.lower().strip() not in _low_prio_skills],
+        *[s for s in eff_skills_raw if s.lower().strip() in _low_prio_skills],
+    ]
     eff_skills_low = [s.lower() for s in eff_skills if len(s.strip()) >= 2]
     pref_locs_raw = [str(l).strip() for l in (prefs.get("preferred_locations") or []) if str(l).strip()]
     eff_location = location.strip() or ", ".join(pref_locs_raw) or profile.get("location") or "India"
@@ -1886,7 +1919,7 @@ async def run_job_hunter(
         _check_respectful_platform("Cutshort", f"https://cutshort.io/jobs/{naukri_slug}-jobs"),
     ]
 
-    search_deadline = time.monotonic() + 25.0
+    search_deadline = time.monotonic() + (42.0 if target_limit >= 30 else 30.0)
 
     async def _step1_boards() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         # When user selects multiple Indian cities, search India broadly in Step 1 so all selected cities are covered

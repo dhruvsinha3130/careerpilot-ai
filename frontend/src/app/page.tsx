@@ -897,6 +897,29 @@ export default function IndependentProjectChatWorkspace() {
     setNotice("Cancelled active request.");
   };
 
+  // Draft persistence across reconnects / tab switches
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const saved = sessionStorage.getItem(`cp_draft_${convId || "new"}`) || "";
+      if (saved && !command) setCommand(saved);
+    } catch {
+      // ignore storage errors
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convId]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const k = `cp_draft_${convId || "new"}`;
+      if (command) sessionStorage.setItem(k, command);
+      else sessionStorage.removeItem(k);
+    } catch {
+      // ignore storage errors
+    }
+  }, [command, convId]);
+
   const sendCommand = async (override?: string, explicitCid?: string) => {
     const text = (override ?? command).trim();
     if (!text || sendingRef.current) return;
@@ -983,10 +1006,17 @@ export default function IndependentProjectChatWorkspace() {
         const foundCount = Number(res?.action_data?.jobs_count ?? 0);
         const isZero = Boolean(res?.action_data?.zero_results) || foundCount === 0;
         setLastSearchMeta({
-          requestedLimit: Number(res?.action_data?.batch_summary?.requested_limit || 20),
+          requestedLimit: Number(res?.action_data?.summary_card?.requested_limit || res?.action_data?.batch_summary?.requested_limit || 20),
           excludedCount: Number(res?.action_data?.excluded_jobs?.length || res?.action_data?.batch_summary?.excluded_count || 0),
           zeroResults: isZero,
         });
+        // Priority 7: automatically switch to Jobs after a successful discovery search
+        if (!isZero && foundCount > 0) {
+          setTab("jobs");
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("cp:tab-selected", { detail: { tab: "jobs" } }));
+          }
+        }
       } else if (res?.action_data?.intent === "hr_radar_discover" || res?.action_data?.intent === "hr_radar_analyze") setTab("hr_radar");
       else if (res?.action_data?.intent === "batch_prepare_top") setTab("tracker");
       else if (res?.action_data?.intent === "research_companies") setTab("contacts");
@@ -1553,7 +1583,7 @@ export default function IndependentProjectChatWorkspace() {
               sendCommand();
             }
           }}
-          placeholder="Ask CareerPilot to find jobs, explore opportunities or prepare your applications..."
+          placeholder="Message CareerPilot..."
           disabled={sending}
           className="w-full resize-y min-h-[44px] max-h-40 bg-transparent text-xs sm:text-sm text-[#F5F5F5] placeholder:text-[#71717A] focus:outline-none leading-relaxed"
         />
@@ -2549,43 +2579,43 @@ export default function IndependentProjectChatWorkspace() {
 
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <Filter className="w-3.5 h-3.5 text-[#E8D27D]" />
-                {(["all", "suitable", "remote"] as const).map((fm) => (
-                  <button
-                    key={fm}
-                    type="button"
-                    onClick={() => setJobFilter(fm)}
-                    className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
-                      jobFilter === fm ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/40" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"
-                    }`}
-                  >
-                    {fm === "all" ? "All Tiers" : fm === "suitable" ? "Strong & Good (65%+)" : "Remote Only"}
-                  </button>
-                ))}
                 {(
                   [
-                    ["all", "Eligible All"],
-                    ["24h", "Last 24h"],
-                    ["3d", "Last 3d"],
+                    ["all", "All Relevant"],
+                    ["high_match", "Strong+ (70%+)"],
+                    ["fresher", "Fresher"],
                     ["7d", "Last 7d"],
-                    ["fresher", "Fresher / 0–1 Yr"],
-                    ["0_2yr", "0–2 Yrs"],
-                    ["hybrid", "Hybrid"],
-                    ["high_match", "High Match (75%+)"],
                     ["applied", "Applied"],
-                    ["skipped", "Skipped / Ineligible"],
+                    ["skipped", "Low / Skipped"],
                   ] as const
                 ).map(([fk, fl]) => (
                   <button
                     key={fk}
                     type="button"
-                    onClick={() => setFreshFilter(fk)}
+                    onClick={() => {
+                      setFreshFilter(fk);
+                      if (fk === "all") setJobFilter("all");
+                    }}
                     className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
-                      freshFilter === fk ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/40" : "bg-[#191919] text-[#A1A1AA] border-[#292929]"
+                      freshFilter === fk && jobFilter !== "remote"
+                        ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/40"
+                        : "bg-[#191919] text-[#A1A1AA] border-[#292929] hover:text-[#F5F5F5]"
                     }`}
                   >
                     {fl}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={() => setJobFilter(jobFilter === "remote" ? "all" : "remote")}
+                  className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                    jobFilter === "remote"
+                      ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/40"
+                      : "bg-[#191919] text-[#A1A1AA] border-[#292929] hover:text-[#F5F5F5]"
+                  }`}
+                >
+                  Remote
+                </button>
                 <select
                   value={jobSort}
                   onChange={(e) => setJobSort(e.target.value as any)}
@@ -2595,14 +2625,6 @@ export default function IndependentProjectChatWorkspace() {
                   <option value="freshness">Sort: Freshness</option>
                   <option value="eligibility">Sort: Fresher Eligibility</option>
                 </select>
-                <button
-                  type="button"
-                  onClick={() => sendCommand("Find jobs posted in the last 7 days")}
-                  disabled={sending}
-                  className="px-2.5 py-1 rounded-lg border bg-[#191919] border-[#292929] text-[#A1A1AA] hover:text-[#E8D27D] cursor-pointer"
-                >
-                  Last 7 Days
-                </button>
                 <button
                   type="button"
                   onClick={() => sendCommand("Exclude companies already shown and find 20 more jobs")}
@@ -2669,28 +2691,17 @@ export default function IndependentProjectChatWorkspace() {
                 ))}
               </div>
             )}
-            {jobs.length > 0 && !sending && ((lastSearchMeta && jobs.length < lastSearchMeta.requestedLimit) || sourceStatuses.some((s) => !String(s.status || "").startsWith("Successfully"))) && (
+            {jobs.length > 0 && !sending && lastSearchMeta && jobs.length < lastSearchMeta.requestedLimit && (
               <div className="px-3.5 py-2 rounded-xl bg-[#141414] border border-[#292929] text-[11px] text-[#A1A1AA] flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  Showing <strong className="text-[#F5F5F5]">{jobs.length}</strong> verified matching jobs
-                  {lastSearchMeta && jobs.length < lastSearchMeta.requestedLimit ? ` (fewer than ${lastSearchMeta.requestedLimit} requested currently available after eligibility checks)` : ""}.{" "}
-                  {sourceStatuses.filter((s) => !String(s.status || "").startsWith("Successfully")).length > 0 && (
-                    <span className="text-[#DDBB72]">
-                      Restricted/rate-limited sources:{" "}
-                      {sourceStatuses
-                        .filter((s) => !String(s.status || "").startsWith("Successfully"))
-                        .map((s) => `${s.source} (${s.status})`)
-                        .slice(0, 4)
-                        .join(", ")}
-                    </span>
-                  )}
+                  Returned <strong className="text-[#F5F5F5]">{jobs.length}</strong> unique jobs of <strong className="text-[#F5F5F5]">{lastSearchMeta.requestedLimit}</strong> requested across accessible sources.
                 </span>
                 <button
                   type="button"
-                  onClick={() => setShowSourcesTable(true)}
+                  onClick={() => setShowSourcesTable((v) => !v)}
                   className="text-[#E8D27D] hover:underline shrink-0 cursor-pointer"
                 >
-                  View Source Details
+                  {showSourcesTable ? "Hide search details" : "Search details"}
                 </button>
               </div>
             )}
@@ -2890,27 +2901,6 @@ export default function IndependentProjectChatWorkspace() {
                             >
                               Find HR
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setTab(contacts.some((c) => c.job_id === j.id && c.approval_status === "approved") ? "outreach" : "contacts")}
-                              className="px-2.5 py-1 rounded-lg bg-[#191919] hover:bg-[#222222] border border-[#292929] hover:border-[#E8D27D]/40 text-[11px] text-[#A1A1AA] hover:text-[#F5F5F5] transition-all duration-150 active:scale-[0.97] cursor-pointer"
-                            >
-                              Prepare Email
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const linkedPost = hrRadarPosts.find((hp) => hp.id === j.match_breakdown?.v2_meta?.linked_hr_post_id);
-                                const dmText =
-                                  linkedPost?.dm_draft ||
-                                  `Hi ${j.match_breakdown?.v2_meta?.discovered_recruiter?.name || "Hiring Team"}, I applied for ${j.title} at ${j.company}. With verified hands-on experience in ${(j.matching_skills || []).slice(0, 3).join(", ") || "Python & Backend"}, I'd love to connect and share my tailored resume.`;
-                                navigator.clipboard?.writeText(dmText);
-                                setNotice(`Copied LinkedIn DM for ${j.company}`);
-                              }}
-                              className="px-2.5 py-1 rounded-lg bg-[#191919] hover:bg-[#222222] border border-[#292929] hover:border-[#3A3A3A] text-[11px] text-[#A1A1AA] hover:text-[#F5F5F5] transition-all duration-150 active:scale-[0.97] cursor-pointer"
-                            >
-                              Copy LinkedIn DM
-                            </button>
                             {hasValidUrl ? (
                               <a
                                 href={j.application_url}
@@ -2929,6 +2919,29 @@ export default function IndependentProjectChatWorkspace() {
                         </div>
                         {isExp && (
                           <div className="mt-3 pt-3 border-t border-[#292929] space-y-3 text-xs cp-accordion-enter">
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setTab(contacts.some((c) => c.job_id === j.id && c.approval_status === "approved") ? "outreach" : "contacts")}
+                                className="px-2.5 py-1 rounded-lg bg-[#191919] hover:bg-[#222222] border border-[#292929] hover:border-[#E8D27D]/40 text-[11px] text-[#E8D27D] cursor-pointer"
+                              >
+                                Prepare Email
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const linkedPost = hrRadarPosts.find((hp) => hp.id === j.match_breakdown?.v2_meta?.linked_hr_post_id);
+                                  const dmText =
+                                    linkedPost?.dm_draft ||
+                                    `Hi ${j.match_breakdown?.v2_meta?.discovered_recruiter?.name || "Hiring Team"}, I applied for ${j.title} at ${j.company}. With verified hands-on experience in ${(j.matching_skills || []).slice(0, 3).join(", ") || "Python & Backend"}, I'd love to connect and share my tailored resume.`;
+                                  navigator.clipboard?.writeText(dmText);
+                                  setNotice(`Copied LinkedIn DM for ${j.company}`);
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-[#191919] hover:bg-[#222222] border border-[#292929] text-[11px] text-[#A1A1AA] hover:text-[#F5F5F5] cursor-pointer"
+                              >
+                                Copy LinkedIn DM
+                              </button>
+                            </div>
                             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-[11px]">
                               {[
                                 ["Skills Match", `${j.match_breakdown?.skills_match?.percentage ?? 0}%`],
