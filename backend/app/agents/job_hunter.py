@@ -1753,6 +1753,13 @@ async def run_job_hunter(
         roles_pool = [role.strip()]
     else:
         roles_pool = list(dict.fromkeys([*passed_roles, *([role.strip()] if role.strip() else []), *target_roles_list]))
+    # Blend resume-inferred roles when fewer than 3 roles exist (never overriding explicit single-role chat queries)
+    if not role.strip() and not passed_roles and len(roles_pool) < 3 and resume_inferred_roles:
+        for ir in resume_inferred_roles:
+            if ir.lower() not in {r.lower() for r in roles_pool}:
+                roles_pool.append(ir)
+            if len(roles_pool) >= 5:
+                break
     if not roles_pool:
         if resume_inferred_roles:
             roles_pool = resume_inferred_roles[:4]
@@ -2032,6 +2039,7 @@ async def run_job_hunter(
     unique_by_source: Dict[str, int] = {}
     rej_loc_by_source: Dict[str, int] = {}
     rej_role_by_source: Dict[str, int] = {}
+    dedup_key_to_prep: Dict[str, Dict[str, Any]] = {}
 
     def _sort_priority_key(it: Dict[str, Any]) -> Tuple[int, int, int, int, int, float]:
         reg = classify_india_eligibility(it.get("location", ""), it.get("title", ""), it.get("description", ""), it.get("source", ""))
@@ -2144,6 +2152,21 @@ async def run_job_hunter(
 
         if (canon_u and canon_u in seen_canon_urls) or tcl_key in seen_title_comp_loc or tc_key in seen_title_comp:
             skipped_duplicates += 1
+            # Preserve multi-source attribution when the same opening appears on another platform
+            existing_prep = (
+                dedup_key_to_prep.get(canon_u)
+                or dedup_key_to_prep.get(tcl_key)
+                or dedup_key_to_prep.get(tc_key)
+            )
+            if existing_prep and isinstance(existing_prep.get("record"), dict):
+                mb_ex = dict(existing_prep["record"].get("match_breakdown") or {})
+                v2_ex = dict(mb_ex.get("v2_meta") or {})
+                also = list(v2_ex.get("also_found_on") or [])
+                if src_name and src_name != existing_prep.get("src_name") and src_name not in also:
+                    also.append(src_name)
+                    v2_ex["also_found_on"] = also
+                    mb_ex["v2_meta"] = v2_ex
+                    existing_prep["record"]["match_breakdown"] = mb_ex
             continue
 
         if canon_u:
@@ -2263,6 +2286,10 @@ async def run_job_hunter(
             "elig": elig,
         }
         saved_jobs.append(item_prep)
+        if canon_u:
+            dedup_key_to_prep[canon_u] = item_prep
+        dedup_key_to_prep[tcl_key] = item_prep
+        dedup_key_to_prep[tc_key] = item_prep
 
     if db.active_mode == "supabase" and saved_jobs:
         sem_up = asyncio.Semaphore(6)
@@ -2412,6 +2439,7 @@ async def run_job_hunter(
         "search_session_id": search_session_id,
         "jobs": saved_jobs,
         "total_found": len(saved_jobs),
+        "raw_retrieved_count": len(raw_jobs),
         "exact_matches_count": exact_count,
         "relaxed_matches_count": relaxed_count,
         "expansion_note": expansion_note,

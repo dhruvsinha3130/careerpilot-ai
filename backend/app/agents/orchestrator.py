@@ -729,90 +729,88 @@ async def handle_careerpilot_command(
             # Automated connected HR Radar discovery bounded tightly within request budget
             aid_shortlist = _log_activity(user_id, "CareerPilot", "Preparing shortlist & HR signals", "running", 88, "Preparing shortlisted candidates & scanning HR Radar...")
             hr_found = 0
+            contacts_synced = 0
             try:
                 hr_rad = await asyncio.wait_for(
                     discover_hr_posts(
                         user_id=user_id,
                         role_query=params.get("role") or "",
                         location=params.get("location") or "India",
-                        limit=10,
+                        limit=12,
                         conversation_id=conv_id or None,
                         use_llm=False,
                         allow_company_crawl=False,
                     ),
-                    timeout=6.0,
+                    timeout=8.0,
                 )
-                hr_found = hr_rad.get("relevant_count", 0)
+                hr_found = int(hr_rad.get("relevant_count") or 0)
+                contacts_synced = int(hr_rad.get("synced_contacts_count") or 0)
             except Exception:
                 pass
-            _finish_activity(aid_shortlist, user_id, "completed", f"Shortlist ready ({len(scored)} jobs, {hr_found} HR signal(s)).")
+            _finish_activity(aid_shortlist, user_id, "completed", f"Shortlist ready ({len(scored)} jobs, {hr_found} HR signal(s), {contacts_synced} contact(s)).")
             try:
                 from .job_monitor import ensure_default_monitor_for_conversation
                 ensure_default_monitor_for_conversation(user_id, conv_id or None)
             except Exception:
                 pass
 
-            strong = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and j.get("match_score", 0) >= 80)
-            good = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and 65 <= j.get("match_score", 0) < 80)
+            # Match categories decoupled from freshness: Excellent (86+), Strong (74+), Good (58+), Partial (40+), Low
+            strong = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and j.get("match_score", 0) >= 74)
+            good = sum(1 for j in scored if ((j.get("match_breakdown") or {}).get("score_calculated", True)) and 58 <= j.get("match_score", 0) < 74)
             other_m = max(0, len(scored) - strong - good)
             run["results_count"] = len(scored)
+            run["raw_retrieved_count"] = int(search_res.get("raw_retrieved_count") or len(scored))
             run["strong_matches"] = strong
             run["good_matches"] = good
             run["other_matches"] = other_m
             run["hr_signals"] = hr_found
+            run["contacts_synced"] = contacts_synced
             run["status"] = "completed"
             run["completed_at"] = utc_now()
-            run = set_search_run_stage(user_id, run, "save", "completed", f"Saved {len(scored)} job(s) and {hr_found} HR signal(s).")
+            run = set_search_run_stage(user_id, run, "save", "completed", f"Saved {len(scored)} unique job(s), {hr_found} HR signal(s), and {contacts_synced} contact(s).")
 
             loc_str = f" in **{search_res['location']}**" if search_res["location"] else ""
             resume_note = f"\n\n> **Note:** {resume_notice} Match scores are hidden until a resume is uploaded." if resume_notice else ""
             skills_preview = ", ".join((search_res.get("skills_used") or [])[:6]) or "None specified"
-            res_ver_label = (
-                f"{search_res.get('resume_filename')} (v{search_res.get('resume_version', 1)})"
-                if search_res.get("resume_filename")
-                else "No resume uploaded"
-            )
 
             if len(scored) == 0:
-                blocked_srcs = [s["source"] for s in search_res["source_statuses"] if not str(s.get("status", "")).startswith("Successfully")]
                 reply = (
-                    f"No matching live jobs were found right now for **{search_res['query']}**{loc_str}.\n\n"
-                    f"- **Checked:** {len(search_res['source_statuses'])} sources ({search_res.get('excluded_count', 0)} filtered"
-                    + (f"; restricted: {', '.join(blocked_srcs[:5])}" if blocked_srcs else "")
-                    + ").\n"
-                    f"- **Next step:** Broaden locations (e.g. **India** / **Remote India**) or relax filters in Preferences and retry."
+                    f"No matching opportunities were found right now for **{search_res['query']}**{loc_str}.\n\n"
+                    f"Try broadening your target locations (e.g., **India** or **Remote India**) or relaxing filters in Preferences, then search again."
                 )
                 action_data["zero_results"] = True
                 action_data["retry_recommended"] = True
                 action_data["agent_steps"] = [
                     {"agent": "Job Hunter", "status": "completed", "detail": f"0 eligible listings matched ({search_res.get('excluded_count', 0)} filtered)."},
                     {"agent": "Job Matcher", "status": "completed", "detail": "Skipped scoring (0 qualifying listings)."},
-                    {"agent": "HR Radar", "status": "completed", "detail": f"Scanned {hr_found} hiring/networking signal(s)."},
+                    {"agent": "HR Radar", "status": "completed", "detail": f"Scanned {hr_found} hiring signal(s)."},
                 ]
             else:
                 reply = (
-                    f"**Your job search is complete!**\n\n"
-                    f"- **Jobs discovered:** {len(scored)} ({strong} strong matches · {good} good · {other_m} other relevant)\n"
-                    f"- **Skills used:** {skills_preview}\n"
-                    f"- **Locations:** {search_res['location'] or 'India'}\n"
-                    f"- **Resume used:** {res_ver_label}"
-                    f"{resume_note}\n\n"
-                    f"Click **View All Jobs** to explore the ranked list, match explanations, and apply links."
+                    f"Found **{len(scored)}** relevant opportunities"
+                    + (f"{loc_str}" if loc_str else "")
+                    + ".\n\n"
+                    f"- **Strong / Excellent:** {strong} · **Good:** {good} · **Other:** {other_m}\n"
+                    f"- **HR Signals:** {hr_found} · **Contacts Linked:** {contacts_synced}\n"
+                    f"- **Skills Used:** {skills_preview}"
+                    f"{resume_note}"
                 )
                 action_data["zero_results"] = False
                 action_data["agent_steps"] = [
-                    {"agent": "Job Hunter", "status": "completed", "detail": f"Saved {search_res['total_found']} eligible listings ({search_res.get('excluded_count', 0)} filtered)."},
-                    {"agent": "Job Matcher", "status": "completed", "detail": f"Ranked {len(scored)} jobs ({strong} Strong, {good} Good)." if not resume_notice else f"Returned {len(scored)} listings (resume required for scores)."},
-                    {"agent": "HR Radar", "status": "completed", "detail": f"Scanned {hr_found} hiring/networking signal(s)."},
+                    {"agent": "Job Hunter", "status": "completed", "detail": f"Saved {search_res['total_found']} unique listings ({search_res.get('duplicates_flagged', 0)} duplicates removed)."},
+                    {"agent": "Job Matcher", "status": "completed", "detail": f"Ranked {len(scored)} jobs ({strong} Strong+, {good} Good)." if not resume_notice else f"Returned {len(scored)} listings."},
+                    {"agent": "HR Radar", "status": "completed", "detail": f"Linked {hr_found} hiring signal(s) and {contacts_synced} contact(s)."},
                 ]
 
             action_data["search_run"] = run
             action_data["summary_card"] = {
                 "total": len(scored),
+                "raw_retrieved": int(search_res.get("raw_retrieved_count") or len(scored)),
                 "strong_matches": strong,
                 "good_matches": good,
                 "other_matches": other_m,
                 "hr_signals": hr_found,
+                "contacts_synced": contacts_synced,
                 "skills_used": (search_res.get("skills_used") or [])[:8],
                 "roles_used": (search_res.get("roles_used") or [])[:5],
                 "location": search_res.get("location") or "",

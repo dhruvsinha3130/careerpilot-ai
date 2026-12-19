@@ -217,3 +217,32 @@ def test_resume_parser_txt_hash_inferred_roles_and_extraction_metadata():
     meta_fail = compute_extraction_metadata("", {}, error="Unreadable scanned PDF")
     assert meta_fail["extraction_status"] == "failed"
     assert "Unreadable" in meta_fail["extraction_error"]
+
+
+def test_match_categories_decoupled_from_freshness_and_hr_company_signals():
+    # Match category must NOT drop just because a listing is older
+    cat_fresh, _ = jm._categorize_priority(82, eligible=True, is_expired=False, freshness_bucket="Posted within the last 24 hours")
+    cat_older, _ = jm._categorize_priority(82, eligible=True, is_expired=False, freshness_bucket="Posted within the last 30 days")
+    assert cat_fresh == cat_older == "Strong Match"
+    assert jm._categorize_score(90) == "Excellent Match"
+    assert jm._categorize_score(65) == "Good Match"
+    assert jm._categorize_score(45) == "Partial Match"
+    assert jm._categorize_score(25) == "Low Match"
+
+    # Verified active-hiring signals derive strictly from real discovered job records
+    from app.agents.hr_radar import _build_company_hiring_signals
+    signals = _build_company_hiring_signals([
+        {
+            "title": "Junior Python Engineer",
+            "company": "Razorpay",
+            "location": "Bengaluru, India",
+            "required_skills": ["Python", "FastAPI", "SQL"],
+            "application_url": "https://boards.greenhouse.io/razorpay/jobs/1",
+            "source": "Greenhouse Career Page",
+            "match_score": 81,
+        }
+    ])
+    assert len(signals) == 1
+    assert signals[0]["company"] == "Razorpay"
+    assert signals[0]["source_name"] == "Verified Active Hiring"
+    assert "boards.greenhouse.io/razorpay/jobs/1" in signals[0]["post_url"]

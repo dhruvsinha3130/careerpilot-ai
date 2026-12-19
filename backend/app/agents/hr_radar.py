@@ -639,19 +639,42 @@ Return JSON: {{
 def _build_skill_queries_from_resume(user_id: str, role_query: str = "", conversation_id: Optional[str] = None) -> List[str]:
     profile = db.select_one("profiles", id=user_id) or {}
     prefs = db.select_one("job_preferences", user_id=user_id) or {}
+    resume_sd: Dict[str, Any] = {}
     if conversation_id:
         c = db.get_conversation(user_id, conversation_id)
-        if c and c.get("preferences"):
-            prefs = {**prefs, **c["preferences"]}
-    skills = list(profile.get("skills") or prefs.get("skills") or [])
+        if c:
+            if c.get("preferences"):
+                prefs = {**prefs, **c["preferences"]}
+            rid = c.get("resume_id") or (c.get("workflow_state") or {}).get("resume_id")
+            if rid:
+                r_doc = db.select_one("resumes", id=rid, user_id=user_id)
+                resume_sd = (r_doc or {}).get("structured_data") or {}
+    if not resume_sd:
+        res_all = [r for r in db.select_all("resumes", user_id=user_id, order_by="created_at") if r.get("is_original")]
+        if res_all:
+            resume_sd = (res_all[0].get("structured_data") or {})
+
+    skills = list(dict.fromkeys([
+        str(s).strip() for s in [
+            *(resume_sd.get("skills") or []),
+            *(resume_sd.get("programming_languages") or []),
+            *(resume_sd.get("frameworks") or []),
+            *(resume_sd.get("tools") or []),
+            *(resume_sd.get("project_technologies") or []),
+            *(profile.get("skills") or []),
+            *(prefs.get("skills") or []),
+        ] if str(s).strip()
+    ]))
     roles = list(prefs.get("target_roles") or [])
+    if not roles and isinstance(resume_sd.get("_file_meta"), dict):
+        roles = list(resume_sd["_file_meta"].get("inferred_roles") or [])
     exp_lvl = (prefs.get("experience_level") or "Fresher").lower()
     is_fresher = any(k in exp_lvl for k in ("fresher", "0", "intern", "entry", "junior", "graduate"))
 
     queries: List[str] = []
     if role_query.strip():
         queries.append(role_query.strip())
-    for r in roles[:2]:
+    for r in roles[:3]:
         if r and r not in queries:
             queries.append(f"Fresher {r}" if is_fresher and "fresher" not in r.lower() else r)
             if f"{r} Hiring" not in queries:
@@ -674,6 +697,89 @@ def _build_skill_queries_from_resume(user_id: str, role_query: str = "", convers
     if not queries:
         queries = ["Python Developer Hiring", "Fresher Python Developer", "MERN Stack Developer Hiring", "Junior Backend Developer"]
     return list(dict.fromkeys(queries))[:6]
+
+
+def _build_company_hiring_signals(cand_jobs: List[Dict[str, Any]], max_items: int = 8) -> List[Dict[str, Any]]:
+    """Derive verified active-hiring signals directly from real discovered job openings (zero fabricated posts)."""
+    signals: List[Dict[str, Any]] = []
+    seen_companies = set()
+    ranked = sorted(cand_jobs, key=lambda j: int(j.get("match_score") or 0), reverse=True)
+    for j in ranked:
+        comp = (j.get("company") or "").strip()
+        url = (j.get("application_url") or "").strip()
+        title = (j.get("title") or "").strip()
+        if not comp or not url or comp.lower() in seen_companies:
+            continue
+        seen_companies.add(comp.lower())
+        skills_str = ", ".join((j.get("required_skills") or [])[:8])
+        loc = j.get("location") or "India"
+        exp = j.get("experience_required") or "Entry-level / check listing"
+        src = j.get("source") or "Company Career Page"
+        raw_text = (
+            f"We are hiring for {title} at {comp} ({loc}). "
+            f"Experience: {exp}. "
+            + (f"Key skills: {skills_str}. " if skills_str else "")
+            + f"Official opening discovered via {src}. Apply here: {url}"
+        )
+        signals.append({
+            "author_name": f"{comp} Talent Team",
+            "designation": f"Official Hiring Team ({src})",
+            "company": comp,
+            "post_date": j.get("posted_date") or "",
+            "post_url": url,
+            "raw_text": raw_text,
+            "source_name": "Verified Active Hiring",
+        })
+        if len(signals) >= max_items:
+            break
+    return signals
+
+
+def _sync_hr_signal_to_contacts(
+    user_id: str,
+    post_view: Dict[str, Any],
+    cand_jobs: List[Dict[str, Any]],
+    conversation_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Promote real discovered HR/hiring contacts from HR Radar into referral_contacts (deduplicated)."""
+    author = (post_view.get("author_name") or "").strip()
+    comp = (post_view.get("company") or "").strip()
+    if not author or author.startswith("Public Poster") or comp in ("", "See Author Profile", "See Hiring Thread", "Hiring Announcement"):
+        return None
+    post_url = (post_view.get("post_url") or "").strip()
+    li_url = (post_view.get("linkedin_profile_url") or "").strip()
+    email = (post_view.get("public_email") or "").strip()
+    if not (post_url or li_url or email):
+        return None
+    # Match to a discovered job at this company when possible
+    matched_job = next((j for j in cand_jobs if (j.get("company") or "").strip().lower() == comp.lower()), None)
+    existing = db.select_all("referral_contacts", user_id=user_id, filters={"company": comp})
+    key = (li_url or email or post_url or author).lower()
+    if any((c.get("source_url") or c.get("linkedin_url") or c.get("email") or c.get("name", "")).lower() == key for c in existing):
+        return None
+    desig = (post_view.get("designation") or "Hiring Team / Recruiter").strip()
+    dept = "Talent Acquisition" if any(k in desig.lower() for k in ("recruit", "talent", "hr", "people")) else "Hiring Lead"
+    c_rec = db.upsert(
+        "referral_contacts",
+        {
+            "user_id": user_id,
+            "job_id": (matched_job or {}).get("id") or post_view.get("linked_job_id") or None,
+            "name": author[:80],
+            "designation": desig[:120],
+            "company": comp[:120],
+            "department": dept,
+            "linkedin_url": li_url,
+            "email": email,
+            "email_verification_status": post_view.get("email_status") or ("Publicly listed but unverified" if email else "Unavailable"),
+            "relevance_reason": f"Discovered via HR Radar ({post_view.get('source_name', 'Hiring Signal')}) · Category: {post_view.get('category', 'ACTIVE_HIRING')}",
+            "source_url": post_url or li_url,
+            "approval_status": "pending",
+            "created_at": utc_now(),
+        },
+    )
+    if conversation_id and c_rec.get("id"):
+        db.append_conv_state_ids(user_id, conversation_id, "contact_ids", [c_rec["id"]])
+    return c_rec
 
 
 async def _fetch_hn_hiring_posts(queries: List[str], limit: int = 14) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -885,11 +991,6 @@ async def discover_hr_posts(
         _fetch_saved_search_feeds(user_id, limit=8),
     )
 
-    all_hits = [*saved_hits, *li_hits, *hn_hits, *gh_hits, *rss_hits]
-    source_statuses = [li_st, hn_st, gh_st, rss_st]
-    if saved_st.get("status") != "not_configured":
-        source_statuses.append(saved_st)
-
     # Pre-fetch shared user profile, conversation resume, jobs, existing HR rows, and notifications once for the whole batch
     profile = db.select_one("profiles", id=user_id) or {}
     conv = db.get_conversation(user_id, conversation_id) if conversation_id else None
@@ -905,6 +1006,19 @@ async def discover_hr_posts(
         cand_jobs = [j for j in user_jobs if j["id"] in c_jids]
     else:
         cand_jobs = user_jobs
+
+    # Derive real active-hiring signals directly from discovered company openings
+    company_signals = _build_company_hiring_signals(cand_jobs, max_items=min(10, max(4, limit // 2)))
+    company_st = {
+        "source": "Verified Active Hiring",
+        "status": "ok",
+        "discovered": len(company_signals),
+        "message": f"Linked {len(company_signals)} active hiring signal(s) from discovered company openings.",
+    }
+    all_hits = [*company_signals, *saved_hits, *li_hits, *hn_hits, *gh_hits, *rss_hits]
+    source_statuses = [company_st, li_st, hn_st, gh_st, rss_st]
+    if saved_st.get("status") != "not_configured":
+        source_statuses.append(saved_st)
     existing_rows = db.select_all("saved_searches", user_id=user_id)
     existing_notifs = db.select_all("notifications", user_id=user_id)
     prefetched_ctx = {
@@ -957,11 +1071,18 @@ async def discover_hr_posts(
 
     relevant_posts: List[Dict[str, Any]] = []
     rejected_count = 0
+    synced_contacts = 0
     for post in analyzed_posts:
         if post.get("approval_status") in ("SKIPPED", "REJECTED") or post.get("category") == "IRRELEVANT":
             rejected_count += 1
         else:
             relevant_posts.append(post)
+            try:
+                c_saved = _sync_hr_signal_to_contacts(user_id, post, cand_jobs, conversation_id=conversation_id)
+                if c_saved:
+                    synced_contacts += 1
+            except Exception:
+                pass
 
     try:
         record_linkedin_sync_status(user_id, ok=True)
@@ -974,6 +1095,7 @@ async def discover_hr_posts(
         "discovered_count": len(all_hits),
         "accessible_count": len(analyzed_posts),
         "relevant_count": len(relevant_posts),
+        "synced_contacts_count": synced_contacts,
         "rejected_count": rejected_count,
         "queries_used": queries,
         "source_statuses": source_statuses,

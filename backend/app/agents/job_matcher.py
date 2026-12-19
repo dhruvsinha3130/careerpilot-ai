@@ -83,24 +83,32 @@ def save_scoring_weights(user_id: str, weights: Dict[str, int]) -> Dict[str, int
 
 
 def _categorize_priority(score: int, eligible: bool, is_expired: bool, freshness_bucket: str) -> Tuple[str, str]:
+    """Classify match category purely on resume relevance (separate from freshness)."""
     if is_expired or not eligible:
-        return "Rejected", "Rejected: Not eligible or irrelevant"
-    if score >= 80 and ("24 hours" in freshness_bucket or "3 days" in freshness_bucket or score >= 85):
-        return "Strong Match", "Priority A: Apply immediately"
-    if score >= 65:
-        return "Good Match", "Priority B: Strong match"
-    if score >= 45:
-        return "Potential Match", "Priority C: Potential match"
-    return "Low Match", "Priority D: Low relevance"
+        return "Low Match" if not is_expired else "Rejected", "Rejected: Not eligible or expired"
+    cat = _categorize_score(score)
+    if score >= 88:
+        prio = "Priority A: Apply immediately"
+    elif score >= 75:
+        prio = "Priority A: Strong fit" if ("24 hours" in freshness_bucket or "3 days" in freshness_bucket) else "Priority B: Strong match"
+    elif score >= 60:
+        prio = "Priority B: Good match"
+    elif score >= 42:
+        prio = "Priority C: Partial match"
+    else:
+        prio = "Priority D: Low relevance"
+    return cat, prio
 
 
 def _categorize_score(score: int) -> str:
-    if score >= 80:
+    if score >= 86:
+        return "Excellent Match"
+    if score >= 74:
         return "Strong Match"
-    if score >= 65:
+    if score >= 58:
         return "Good Match"
-    if score >= 45:
-        return "Similar Opportunity"
+    if score >= 40:
+        return "Partial Match"
     return "Low Match"
 
 
@@ -355,11 +363,14 @@ def deterministic_match(
     # ==============================
     # STAGE B — WEIGHTED RELEVANCE SCORING (30 / 25 / 15 / 15 / 10 / 5)
     # ==============================
-    # 1. Core technical skills (30%)
+    # 1. Core technical skills (30%) — prevent inflated 100% from 1–2 tags alone
     if core_job_skills:
-        skills_ratio = min(1.0, len(core_matching) / max(1, len(core_job_skills)))
+        denom = max(3, len(core_job_skills))
+        skills_ratio = min(1.0, len(core_matching) / denom)
+        if len(core_matching) == len(core_job_skills) and len(core_job_skills) >= 2:
+            skills_ratio = min(1.0, skills_ratio + 0.12)
     elif core_matching:
-        skills_ratio = min(1.0, len(core_matching) / 4.0)
+        skills_ratio = min(0.85, len(core_matching) / 5.0)
     else:
         skills_ratio = 0.0
     skills_pct = round(skills_ratio * 100)
@@ -441,10 +452,13 @@ def deterministic_match(
     matched_custom_kws = [kw for kw in custom_kws if kw in job_text]
 
     raw_total = round(((skills_score + proj_score + role_score + elig_score + edu_score + loc_score) / total_w) * 100)
+    # Keep bonus realistic (+4 max) so partial matches don't inflate to 85–95%
+    bonus = 0
     if matched_industries:
-        raw_total += min(6, len(matched_industries) * 3)
+        bonus += min(2, len(matched_industries))
     if matched_custom_kws:
-        raw_total += min(6, len(matched_custom_kws) * 3)
+        bonus += min(2, len(matched_custom_kws))
+    raw_total += bonus
 
     # Enforce strict Stage A caps — failed eligibility/role/country/core-skills can NEVER show 86%
     if loc_mismatch_fail:
@@ -455,7 +469,12 @@ def deterministic_match(
         raw_total = min(raw_total, 34)
     if generic_only_match:
         raw_total = min(raw_total, 28)
-    total = max(5, min(99, raw_total))
+    # Realistic ceiling when some required core skills are missing
+    if len(missing) >= 3 and skills_pct < 65:
+        raw_total = min(raw_total, 73)
+    elif len(missing) >= 1 and skills_pct < 80:
+        raw_total = min(raw_total, 84)
+    total = max(5, min(97, raw_total))
 
     why_matches: List[str] = []
     for cm in core_matching[:5]:

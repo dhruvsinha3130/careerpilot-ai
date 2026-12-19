@@ -55,6 +55,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<string>("chat");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [user, setUser] = useState<{ email: string; full_name?: string } | null>(null);
   const [ready, setReady] = useState(false);
@@ -222,7 +223,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
       const cid = res.conversation?.id;
       if (cid) {
         setActiveConvId(cid);
+        setActiveTab("chat");
         dispatchActiveConversation(cid);
+        window.dispatchEvent(new CustomEvent("cp:tab-selected", { detail: { tab: "chat" } }));
       }
       await loadConversations(searchQuery);
       setMobileOpen(false);
@@ -234,7 +237,11 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
   const handleSelectChat = (cid: string) => {
     setActiveConvId(cid);
+    setActiveTab("chat");
     dispatchActiveConversation(cid);
+    if (pathname === "/") {
+      window.dispatchEvent(new CustomEvent("cp:tab-selected", { detail: { tab: "chat" } }));
+    }
     setMobileOpen(false);
     if (pathname !== "/") router.push("/");
   };
@@ -492,81 +499,25 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           )}
         </div>
 
-        {/* Bottom: Separated Backend & AI Provider Connection Indicators + Agent Center + Settings + Profile + Logout */}
+        {/* Bottom: Clean Workspace Navigation + Settings + Profile + Logout (no internal backend/AI status clutter) */}
         <div className="p-2.5 border-t border-[#292929] space-y-1 shrink-0">
-          {!sidebarCollapsed && (
-            <div className="px-2.5 py-2 mb-1 rounded-lg bg-[#141414] border border-[#292929] space-y-1.5 text-[11px]">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      conn.state === "connected"
-                        ? "bg-[#86B99A]"
-                        : conn.state === "failed"
-                        ? "bg-[#E28A8A]"
-                        : "bg-[#E8D27D] animate-pulse"
-                    }`}
-                  />
-                  <span className="text-[#A1A1AA]">
-                    Backend:{" "}
-                    <strong
-                      className={
-                        conn.state === "connected"
-                          ? "text-[#86B99A] font-medium"
-                          : conn.state === "failed"
-                          ? "text-[#E28A8A] font-medium"
-                          : "text-[#E8D27D] font-medium"
-                      }
-                    >
-                      {conn.state === "connected"
-                        ? "Connected"
-                        : conn.state === "reconnecting"
-                        ? "Reconnecting"
-                        : conn.state === "failed"
-                        ? conn.failureKind === "cold_start"
-                          ? "Sleeping"
-                          : "Disconnected"
-                        : "Connecting"}
-                    </strong>
-                  </span>
-                </div>
-                {(conn.state === "failed" || conn.state === "reconnecting") && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      initializeBackendConnection({ reconnecting: true, force: true }).then((s) => {
-                        if (s.state === "connected") loadConversations(searchQuery);
-                      })
-                    }
-                    className="inline-flex items-center gap-1 text-[10px] text-[#E8D27D] hover:underline shrink-0 cursor-pointer"
-                    title={conn.error || "Reconnect backend"}
-                  >
-                    <RefreshCw className="w-2.5 h-2.5" />
-                    <span>Reconnect</span>
-                  </button>
-                )}
-              </div>
-
-              <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#222222]">
-                <span className="text-[#71717A]">
-                  AI Provider: <span className="text-[#F5F5F5]">{conn.aiProviderLabel || "Gemini"}</span>
-                </span>
-                <span
-                  className={
-                    conn.aiStatus === "connected"
-                      ? "text-[#86B99A] font-medium"
-                      : conn.aiStatus === "connecting"
-                      ? "text-[#E8D27D] font-medium"
-                      : "text-[#71717A] font-medium"
-                  }
-                >
-                  {conn.aiStatus === "connected"
-                    ? "Connected"
-                    : conn.aiStatus === "connecting"
-                    ? "Connecting"
-                    : "Disconnected"}
-                </span>
-              </div>
+          {!sidebarCollapsed && (conn.state === "failed" || conn.state === "reconnecting") && (
+            <div className="px-2.5 py-2 mb-1 rounded-lg bg-[#1A160B] border border-[#E8D27D]/30 text-[11px] space-y-1">
+              <p className="text-[#E8D27D] leading-snug">
+                CareerPilot is temporarily reconnecting. Your saved data is safe.
+              </p>
+              <button
+                type="button"
+                onClick={() =>
+                  initializeBackendConnection({ reconnecting: true, force: true }).then((s) => {
+                    if (s.state === "connected") loadConversations(searchQuery);
+                  })
+                }
+                className="inline-flex items-center gap-1 text-[10px] text-[#E8D27D] hover:underline cursor-pointer"
+              >
+                <RefreshCw className="w-2.5 h-2.5" />
+                <span>Retry</span>
+              </button>
             </div>
           )}
 
@@ -590,13 +541,18 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                 type="button"
                 onClick={() => {
                   setMobileOpen(false);
+                  setActiveTab(item.id);
                   if (pathname === "/") {
                     window.dispatchEvent(new CustomEvent("cp:tab-selected", { detail: { tab: item.id } }));
                   } else {
                     router.push(`/?tab=${item.id}`);
                   }
                 }}
-                className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919] transition-all duration-150 cursor-pointer"
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all duration-150 cursor-pointer ${
+                  pathname === "/" && activeTab === item.id
+                    ? "bg-[#28230F] text-[#E8D27D] border border-[#E8D27D]/30"
+                    : "text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#191919]"
+                }`}
                 title={item.label}
               >
                 <Icon className="w-4 h-4 shrink-0 text-[#E8D27D]/75" />

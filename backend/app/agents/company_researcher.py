@@ -353,14 +353,19 @@ Job Description Excerpt: {(job.get('description') or '')[:800]}
         })
 
     existing_contacts = db.select_all("referral_contacts", user_id=user_id, filters={"company": company})
-    existing_sources = {(c.get("source_url") or c.get("email") or c.get("name", "")).lower() for c in existing_contacts}
+    existing_sources = set()
+    for ec in existing_contacts:
+        for k_val in (ec.get("linkedin_url"), ec.get("email"), ec.get("source_url"), ec.get("name")):
+            if k_val:
+                existing_sources.add(str(k_val).strip().lower())
 
     saved_contacts = []
     for c in discovered_contacts[:14]:
-        dedup_key = (c.get("source_url") or c.get("email") or c.get("name", "")).lower()
-        if dedup_key in existing_sources:
+        dedup_candidates = [str(c.get(k) or "").strip().lower() for k in ("linkedin_url", "email", "source_url", "name") if c.get(k)]
+        if any(dk in existing_sources for dk in dedup_candidates):
             continue
-        existing_sources.add(dedup_key)
+        for dk in dedup_candidates:
+            existing_sources.add(dk)
         c_rec = db.upsert(
             "referral_contacts",
             {

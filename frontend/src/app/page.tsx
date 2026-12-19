@@ -1534,31 +1534,6 @@ export default function IndependentProjectChatWorkspace() {
         </div>
       )}
 
-      {(() => {
-        const effectivePrefs = preferences?.target_roles?.length || preferences?.preferred_locations?.length ? preferences : accountPrefs;
-        const badges = formatSavedPreferencesBadges(effectivePrefs);
-        if (badges.length === 0) return null;
-        return (
-          <div className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-1.5 rounded-xl bg-[#121212] border border-[#262626] text-[11px]">
-            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-              <span className="text-[#71717A] shrink-0 font-medium">Saved Preferences:</span>
-              {badges.map((b) => (
-                <span key={b.label} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#191919] border border-[#292929] text-[#A1A1AA] max-w-[220px] truncate">
-                  <strong className="text-[#E8D27D] font-medium">{b.label}:</strong> {b.value}
-                </span>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowPrefCard(true)}
-              className="text-[#E8D27D] hover:underline shrink-0 cursor-pointer"
-            >
-              Edit
-            </button>
-          </div>
-        );
-      })()}
-
       <div className="rounded-2xl bg-[#161616] border border-[#292929] cp-surface-sheen focus-within:border-[#E8D27D]/60 focus-within:shadow-[0_0_0_1px_rgba(232,210,125,0.2)] px-4 py-3 transition-all duration-200">
         <textarea
           rows={2}
@@ -1570,7 +1545,7 @@ export default function IndependentProjectChatWorkspace() {
               sendCommand();
             }
           }}
-          placeholder="Tell CareerPilot what jobs you're looking for..."
+          placeholder="Ask CareerPilot to find jobs, explore opportunities or prepare your applications..."
           disabled={sending}
           className="w-full resize-y min-h-[44px] max-h-40 bg-transparent text-xs sm:text-sm text-[#F5F5F5] placeholder:text-[#71717A] focus:outline-none leading-relaxed"
         />
@@ -1620,18 +1595,31 @@ export default function IndependentProjectChatWorkspace() {
 
   return (
     <div className="flex-1 flex flex-col h-full min-h-0 overflow-hidden py-3">
-      {/* Compact Header + Inline 8-Tab Workflow Switcher Inside This Chat */}
+      {/* Single Clean Page Header (navigation lives exclusively in the left sidebar) */}
       <div className="flex flex-col gap-2.5 pb-3 border-b border-[#292929] shrink-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-sm font-semibold text-[#F5F5F5] truncate">
-              {conversation?.title || "New Job Search Project"}
+              {tab === "chat"
+                ? (conversation?.title || "New Job Search")
+                : tab === "resume"
+                ? "Resume Profile"
+                : tab === "jobs"
+                ? "Jobs"
+                : tab === "hr_radar"
+                ? "HR Radar"
+                : tab === "contacts"
+                ? "HR & Contacts"
+                : tab === "customized"
+                ? "Customized Resumes"
+                : tab === "outreach"
+                ? "Cold Emails"
+                : tab === "tracker"
+                ? "Apply & Status"
+                : tab === "interview"
+                ? "Interview Prep"
+                : "AI Team"}
             </span>
-            {preferences?.target_roles?.length > 0 && (
-              <span className="hidden sm:inline-block px-2 py-0.5 rounded-full bg-[#191919] border border-[#292929] text-[11px] text-[#A1A1AA]">
-                {preferences.target_roles.slice(0, 2).join(", ")}
-              </span>
-            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {(sending || preparing || busyKey === "analyze") && (
@@ -1743,28 +1731,6 @@ export default function IndependentProjectChatWorkspace() {
           </div>
         </div>
 
-        <div className="flex gap-1.5 overflow-x-auto pb-0.5">
-          {tabs.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all duration-150 active:scale-[0.98] cursor-pointer ${
-                tab === t.id
-                  ? "bg-[#28230F] text-[#E8D27D] border-[#E8D27D]/45 shadow-[inset_0_1px_0_rgba(240,223,160,0.12)]"
-                  : "bg-[#141414] text-[#A1A1AA] border-[#292929] hover:text-[#F5F5F5] hover:border-[#3A3A3A]"
-              }`}
-            >
-              {t.id === "agents" && <Cpu className="w-3.5 h-3.5 text-[#E8D27D]" />}
-              <span>{t.label}</span>
-              {typeof t.badge === "number" && t.badge > 0 && (
-                <span className="px-1.5 py-0.2 rounded bg-[#0D0D0D] text-[10px] text-[#E8D27D] tabular-nums">
-                  {t.badge}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
       </div>
 
       {/* Non-Blocking Render Free Sleep / Reconnect & Background Restoration Banners */}
@@ -2169,8 +2135,7 @@ export default function IndependentProjectChatWorkspace() {
                       onClick={() => setTab("jobs")}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E8D27D] hover:bg-[#F0DFA0] text-[#090909] text-xs font-semibold cursor-pointer transition-colors"
                     >
-                      <span>View All Jobs ({searchRun.results_count})</span>
-                      <ChevronRight className="w-3.5 h-3.5" />
+                      <span>View Jobs →</span>
                     </button>
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
@@ -2494,12 +2459,12 @@ export default function IndependentProjectChatWorkspace() {
             {batchSummary && jobs.length > 0 && (
               <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 text-xs">
                 {[
-                  ["Total New", batchSummary.total_new],
-                  ["Fresh <24h", batchSummary.fresh_jobs_24h],
-                  ["Fresher / 0–1 Yr", batchSummary.zero_to_one_eligible],
-                  ["Priority A", batchSummary.priority_counts?.["Priority A"] ?? 0],
-                  ["High Match (75%+)", batchSummary.high_match_jobs],
-                  ["Packages Ready", batchSummary.applications_ready],
+                  ["Total Jobs", jobs.length],
+                  ["Strong Matches", jobs.filter((j) => Number(j.match_score || 0) >= 74).length],
+                  ["Fresher Friendly", batchSummary.zero_to_one_eligible],
+                  ["Remote Jobs", jobs.filter((j) => String(j.work_mode || "").toLowerCase().includes("remote") || String(j.location || "").toLowerCase().includes("remote")).length],
+                  ["New This Week", batchSummary.fresh_jobs_24h],
+                  ["Saved Jobs", selectedJobs.length],
                 ].map(([lbl, val]) => (
                   <div key={String(lbl)} className="p-2.5 rounded-xl bg-[#141414] border border-[#292929]">
                     <div className="text-[10px] text-[#71717A]">{lbl}</div>
@@ -2513,10 +2478,11 @@ export default function IndependentProjectChatWorkspace() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-[#F5F5F5]">
-                    Unique Jobs in This Chat ({filteredJobs.length} / {jobs.length}) · {selectedJobs.length} selected
+                    Jobs ({filteredJobs.length})
+                    {selectedJobs.length > 0 ? ` · ${selectedJobs.length} saved` : ""}
                   </h2>
                   <p className="text-[11px] text-[#71717A]">
-                    India-first two-stage matching (30% Skills · 25% Projects · 15% Role · 15% Experience · 10% Education · 5% Location).
+                    CareerPilot searched multiple job sources and found {jobs.length} verified relevant {jobs.length === 1 ? "opportunity" : "opportunities"}.
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -2621,7 +2587,7 @@ export default function IndependentProjectChatWorkspace() {
                     onClick={() => setShowSourcesTable((v) => !v)}
                     className="text-[11px] text-[#E8D27D] hover:underline cursor-pointer"
                   >
-                    {showSourcesTable ? "Hide Sources" : `Source Transparency (${sourceStatuses.length})`}
+                    {showSourcesTable ? "Hide search coverage" : "Search coverage and sources"}
                   </button>
                 )}
               </div>
